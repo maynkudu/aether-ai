@@ -32,6 +32,116 @@ def run_qml(body):
 
 
 class ShellState(unittest.TestCase):
+    def test_hide_api_only_filters_the_resource_monitor_accounts_and_windows(self):
+        functions = '\n'.join(qml_block(SOURCE, 'function ' + name + '(')
+                              for name in ['authTier', 'monitorWindows', 'monitorAccountVisible'])
+        result = run_qml('''
+QtObject { id:prefs; property bool hideApi:false }
+property bool monitorAnalyticsReady:true
+function monitorAccountHasData(account) { return root.monitorWindows(account).length > 0 }
+''' + functions + '''
+Timer { interval:1; running:true; onTriggered: {
+    let oauth={authKind:"oauth",windows:[{minutes:300},{minutes:10080},{minutes:60}]}
+    let api={authKind:"api_key",windows:[{minutes:300},{minutes:10080}]}
+    let noLimits={authKind:"oauth",windows:[]}
+    let readings={allWindows:root.monitorWindows(oauth).length,allOAuth:root.monitorAccountVisible(oauth),allApi:root.monitorAccountVisible(api)}
+    prefs.hideApi=true
+    readings.oauthWindows=root.monitorWindows(oauth).map(w=>w.minutes)
+    readings.oauthVisible=root.monitorAccountVisible(oauth)
+    readings.apiVisible=root.monitorAccountVisible(api)
+    readings.emptyOAuthVisible=root.monitorAccountVisible(noLimits)
+    console.log("SHELL_CHECK "+JSON.stringify(readings));Qt.quit()
+}}
+''')
+        self.assertEqual(result['allWindows'], 3)
+        self.assertTrue(result['allOAuth'])
+        self.assertTrue(result['allApi'])
+        self.assertEqual(result['oauthWindows'], [300, 10080])
+        self.assertTrue(result['oauthVisible'])
+        self.assertFalse(result['apiVisible'])
+        self.assertFalse(result['emptyOAuthVisible'])
+
+    def test_monitor_uses_24_hour_samples_and_hides_accounts_without_data(self):
+        functions = '\n'.join(qml_block(SOURCE, 'function ' + name + '(')
+                              for name in ['usageSum', 'codexUsage', 'accountUsage', 'authTier',
+                                           'monitorWindows', 'monitorAccountUsage',
+                                           'monitorAccountHasData', 'monitorAccountVisible'])
+        result = run_qml('''
+QtObject {id:prefs;property bool hideApi:false}
+property bool monitorAnalyticsReady:true
+property var hiddenProviders:[]
+property var hiddenAccounts:[]
+property var analyticsRows:[{id:"api",inputTokens:700,outputTokens:200,totalTokens:900,requestCount:9,estimatedCostUsd:9,costComplete:true,costEstimated:true}]
+property var monitorAnalyticsData:({samples:[{id:"api",inputTokens:20,outputTokens:5,totalTokens:25,requestCount:2,estimatedCostUsd:0.25,costComplete:true,costEstimated:true}],clients:[],openCode:{status:"not_detected",models:[]}})
+function logo(provider){return provider==="Codex" ? "codex" : String(provider).toLowerCase()}
+function hasUsageData(usage){return !!usage.available}
+''' + functions + '''
+Timer {interval:1;running:true;onTriggered:{
+    let api={id:"api",provider:"Codex",authKind:"api_key",windows:[]}
+    let unavailable={id:"empty",provider:"Claude Code",authKind:"api_key",windows:[]}
+    let oauth={id:"oauth",provider:"Codex",authKind:"oauth",windows:[{minutes:300,remaining:80},{minutes:10080,remaining:70}]}
+    let readings={monitorTokens:root.monitorAccountUsage(api).totals.totalTokens,selectedRangeTokens:root.accountUsage(api).totals.totalTokens,apiVisible:root.monitorAccountVisible(api),unavailableVisible:root.monitorAccountVisible(unavailable),oauthVisible:root.monitorAccountVisible(oauth)}
+    prefs.hideApi=true
+    readings.apiHidden=root.monitorAccountVisible(api)
+    readings.oauthKept=root.monitorAccountVisible(oauth)
+    console.log("SHELL_CHECK "+JSON.stringify(readings));Qt.quit()
+}}
+''')
+        self.assertEqual(result['monitorTokens'], 25)
+        self.assertEqual(result['selectedRangeTokens'], 900)
+        self.assertTrue(result['apiVisible'])
+        self.assertFalse(result['unavailableVisible'])
+        self.assertTrue(result['oauthVisible'])
+        self.assertFalse(result['apiHidden'])
+        self.assertTrue(result['oauthKept'])
+
+    def test_monitor_accounts_ignore_analytics_visibility_and_use_their_own_24_hour_reading(self):
+        functions = '\n'.join(qml_block(SOURCE, 'function ' + name + '(')
+                              for name in ['usageSum', 'codexUsage', 'accountUsage', 'authTier',
+                                           'accountHasData', 'hasUsageData', 'monitorWindows',
+                                           'monitorAccountUsage', 'monitorAccountHasData',
+                                           'monitorAccountVisible', 'accountRows', 'overviewGroups'])
+        result = run_qml('''
+QtObject {id:prefs;property bool hideApi:false;property bool hideUnavailableAccounts:true}
+property bool usageReady:true
+property bool monitorAnalyticsReady:true
+property var hiddenProviders:[]
+property var hiddenAccounts:[]
+property var analyticsRows:[{id:"api",inputTokens:700,outputTokens:200,totalTokens:900,requestCount:9,estimatedCostUsd:9,costComplete:true,costEstimated:true}]
+property var monitorAnalyticsData:({samples:[],clients:[],openCode:{status:"not_detected",models:[]}})
+property var openCodeAnalytics:({status:"not_detected",models:[]})
+property var clientUsage:[]
+property var allAccounts:[
+    {id:"oauth",provider:"Codex",authKind:"oauth",windows:[{minutes:300,remaining:80},{minutes:10080,remaining:70}]},
+    {id:"api",provider:"Codex",authKind:"api_key",windows:[]},
+    {id:"empty",provider:"Claude Code",authKind:"api_key",windows:[]}
+]
+function logo(provider){return provider==="Codex" ? "codex" : String(provider).toLowerCase()}
+function removedProvider(){return false}
+function windowFor(account,minutes){return (account.windows||[]).find(w=>Number(w.minutes)===minutes)||null}
+property var displayAccounts:allAccounts.filter(a=>!removedProvider(a.provider)&&!hiddenProviders.includes(logo(a.provider))&&!hiddenAccounts.includes(String(a.id)))
+property var accounts:displayAccounts.filter(a=>!prefs.hideUnavailableAccounts||!root.usageReady||root.accountHasData(a))
+property var monitorAccounts:displayAccounts.filter(a=>root.monitorAccountVisible(a))
+property var monitorAccountGroups:root.overviewGroups(root.monitorAccounts,true)
+property var drawerRows:monitorAccountGroups.reduce((rows,group)=>rows.concat(group.rows.map(row=>row.map(item=>String(item.account.id)))),[])
+''' + functions + '''
+Timer {interval:1;running:true;onTriggered:{
+    let readings={analyticsAccounts:root.accounts.map(a=>a.id),monitorAccounts:root.monitorAccounts.map(a=>a.id),drawerRows:root.drawerRows}
+    root.monitorAnalyticsData={samples:[{id:"api",inputTokens:20,outputTokens:5,totalTokens:25,requestCount:2,estimatedCostUsd:.25,costComplete:true,costEstimated:true}],clients:[],openCode:{status:"not_detected",models:[]}}
+    readings.after24h=root.monitorAccounts.map(a=>a.id)
+    readings.after24hTokens=root.monitorAccountUsage(root.monitorAccounts.find(a=>a.id==="api")).totals.totalTokens
+    prefs.hideUnavailableAccounts=false
+    readings.globalPreferenceDoesNotAddEmpty=root.monitorAccounts.some(a=>a.id==="empty")
+    console.log("SHELL_CHECK "+JSON.stringify(readings));Qt.quit()
+}}
+''')
+        self.assertEqual(result['analyticsAccounts'], ['oauth', 'api'])
+        self.assertEqual(result['monitorAccounts'], ['oauth'])
+        self.assertEqual(result['drawerRows'], [['oauth']])
+        self.assertEqual(result['after24h'], ['oauth', 'api'])
+        self.assertEqual(result['after24hTokens'], 25)
+        self.assertFalse(result['globalPreferenceDoesNotAddEmpty'])
+
     def test_service_rows_preserve_auth_hierarchy_and_pair_unknown_or_free_peers(self):
         cases = [(['oauth', 'oauth'], [2]), (['oauth'] * 3, [2, 1]),
                  (['oauth', 'oauth', 'api_key'], [2, 1]),
@@ -137,6 +247,32 @@ Timer { interval:10; running:true; repeat:true; onTriggered: {
         self.assertTrue(result['covered'])
         self.assertTrue(result['visibleMotion'])
         self.assertEqual(result['reduced'], 1)
+
+    def test_metric_switch_crossfades_the_chart_and_respects_reduced_motion(self):
+        functions = '\n'.join(qml_block(SOURCE, 'function ' + name + '(')
+                              for name in ['dataDuration'])
+        blocks = '\n'.join(qml_block(SOURCE, marker) for marker in [
+            'onAnalyticsMetricChanged:',
+            'Timer { id: analyticsMetricSwapTimer;',
+            'Behavior on analyticsMetricSwap'])
+        result = run_qml('''
+property string analyticsMetric:"tokens"
+property real analyticsMetricSwap:1
+property int phase:0
+property int ticks:0
+property var readings:({})
+QtObject {id:prefs;property string motionStyle:"smooth";property int dataMotionMs:450}
+''' + functions + blocks + '''
+Timer {interval:20;running:true;repeat:true;onTriggered:{
+    root.ticks++
+    if(root.phase===0) {root.analyticsMetric="cost";root.phase=1}
+    else if(root.phase===1) {root.readings.fading=root.analyticsMetricSwap<1;root.phase=2}
+    else if(root.phase===2 && root.ticks>8) {root.readings.revealed=root.analyticsMetricSwap>0.2;prefs.motionStyle="reduced";root.analyticsMetric="tokens";root.readings.reduced=root.analyticsMetricSwap===1;console.log("SHELL_CHECK "+JSON.stringify(root.readings));Qt.quit()}
+}}
+''')
+        self.assertTrue(result['fading'])
+        self.assertTrue(result['revealed'])
+        self.assertTrue(result['reduced'])
 
     def test_real_process_loading_and_failure_keep_the_last_successful_reading(self):
         backend = 'import json,sys,time;time.sleep(0.15);sys.exit(1) if sys.argv[1]!="7" else print(json.dumps({"samples":[{"id":"recorded"}],"clients":[],"openCode":{"status":"ok"}}))'

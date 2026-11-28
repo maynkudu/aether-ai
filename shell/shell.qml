@@ -15,73 +15,81 @@ ShellRoot {
     property bool usageReady: false
     property bool cacheReady: false
     property string analyticsError: ""
+    property var monitorAnalyticsData: ({samples:[],clients:[],openCode:{status:"not_detected",models:[]}})
+    property bool monitorAnalyticsReady: false
+    property string monitorAnalyticsError: ""
+    property bool monitorAnalyticsLoading: monitorAnalyticsReader.running
     property bool analyticsLoading: analyticsReader.running
     property bool cacheLoading: reader.running
-    property bool localDataLoading: analyticsLoading || cacheLoading
-    property string loadingMessage: cacheLoading && !cacheReady ? "Reading cached limits…" : analyticsLoading ? "Reading local usage…" : cacheLoading ? "Refreshing cached limits…" : analyticsError || (analyticsUpdatedAt ? "Local usage updated " + Qt.formatTime(new Date(analyticsUpdatedAt),"HH:mm") : "Waiting for local usage")
+    property bool localDataLoading: analyticsLoading || cacheLoading || (root.opened && monitorAnalyticsLoading)
+    property string loadingMessage: cacheLoading && !cacheReady ? "Reading cached limits…" : analyticsLoading ? "Reading local usage…" : root.opened && monitorAnalyticsLoading ? "Reading 24-hour usage…" : cacheLoading ? "Refreshing cached limits…" : analyticsError || (analyticsUpdatedAt ? "Local usage updated " + Qt.formatTime(new Date(analyticsUpdatedAt),"HH:mm") : "Waiting for local usage")
     property double analyticsUpdatedAt: 0
     function usageSum(rows) {
-        let total={inputTokens:0,outputTokens:0,cachedInputTokens:0,cacheWriteInputTokens:0,totalTokens:0,steps:0,costUsd:null,costComplete:true,tokensComplete:true}
+        let total={inputTokens:0,outputTokens:0,cachedInputTokens:0,cacheWriteInputTokens:0,totalTokens:0,steps:0,costUsd:null,costComplete:true,costEstimated:false,tokensComplete:true}
         for(let row of rows) {
             for(let key of ["inputTokens","outputTokens","cachedInputTokens","cacheWriteInputTokens","totalTokens","steps"]) total[key]+=Number(row[key] || 0)
-            if(typeof row.costUsd === "number") total.costUsd=Number(total.costUsd || 0)+row.costUsd
+            if(typeof row.costUsd === "number" && isFinite(row.costUsd) && row.costUsd >= 0) total.costUsd=Number(total.costUsd || 0)+row.costUsd
             else total.costComplete=false
             if(row.costComplete === false) total.costComplete=false
+            if(row.costEstimated === true) total.costEstimated=true
             if(row.tokensComplete === false) total.tokensComplete=false
         }
         return total
     }
     function codexUsage(rows) {
-        return usageSum(rows.map(r => ({inputTokens:r.inputTokens,outputTokens:r.outputTokens,cachedInputTokens:r.cachedInputTokens,totalTokens:r.totalTokens,steps:r.requestCount,costUsd:r.knownCostUsd === undefined ? r.estimatedCostUsd : r.knownCostUsd,costComplete:r.costComplete})))
+        return usageSum(rows.map(r => ({inputTokens:r.inputTokens,outputTokens:r.outputTokens,cachedInputTokens:r.cachedInputTokens,cacheWriteInputTokens:r.cacheWriteInputTokens,totalTokens:r.totalTokens,steps:r.requestCount,costUsd:r.knownCostUsd === undefined ? r.estimatedCostUsd : r.knownCostUsd,costComplete:r.costComplete,costEstimated:r.costEstimated !== false})))
     }
-    function accountUsage(account) {
+    function accountUsage(account, usageSource) {
+        let rows=usageSource ? usageSource.rows : root.analyticsRows
+        let openCode=usageSource ? usageSource.openCode : root.openCodeAnalytics
+        let clients=usageSource ? usageSource.clients : root.clientUsage
         let client=root.logo(account.provider)
         if(client === "codex") {
-            let rows=root.analyticsRows.filter(r => r.id === account.id)
-            return rows.length ? {available:true,totals:codexUsage(rows),scope:"This account",sourceKey:"codex:"+account.id,estimated:true} : {available:false}
+            let matching=rows.filter(r => r.id === account.id)
+            return matching.length ? {available:true,totals:codexUsage(matching),scope:"This account",sourceKey:"codex:"+account.id,estimated:true} : {available:false}
         }
         if(client === "opencode") {
-            if(root.openCodeAnalytics.status !== "ok") {
+            if(openCode.status !== "ok") {
+                if(usageSource) return {available:false}
                 if(account.authKind === "free" && account.activity) return {available:true,totals:account.activity,scope:"Enabled free models · cached 7 days",sourceKey:"opencode:free",periodDays:7,partial:true}
                 return {available:false}
             }
-            let models=root.openCodeModels
+            let models=openCode.models || []
             let scope="All OpenCode usage on this device"
-            let source=account.usageProvider || "device"
+            let sourceProvider=account.usageProvider || "device"
             if(account.authKind === "free") {
                 let ids=(account.freeModels || []).map(m => m.providerID+"/"+(m.modelID || m.id))
                 models=models.filter(m => ids.includes(m.providerID+"/"+m.modelID));scope="Enabled free models"
             } else if(account.usageProvider) {
                 models=models.filter(m => m.providerID === account.usageProvider);scope=account.usageProvider+" through OpenCode"
-                if(!models.length) { models=root.openCodeModels;scope="All OpenCode usage on this device";source="device" }
+                if(!models.length) { models=openCode.models || [];scope="All OpenCode usage on this device";sourceProvider="device" }
             }
             if(!models.length) return {available:false}
             let totals=usageSum(models)
-            return {available:true,totals:totals,scope:scope,sourceKey:account.authKind === "free" ? "opencode:free" : "opencode:"+source,shared:source === "device" && account.authKind !== "free",estimated:true}
+            return {available:true,totals:totals,scope:scope,sourceKey:account.authKind === "free" ? "opencode:free" : "opencode:"+sourceProvider,shared:sourceProvider === "device" && account.authKind !== "free",estimated:true}
         }
-        let data=root.clientUsage.find(c => c.provider === account.provider)
+        let data=clients.find(c => c.provider === account.provider)
         if(!data || data.status !== "ok") return {available:false}
         let home=(data.accounts || []).find(p => p.id === account.id)
         if(home) return home.status === "empty" ? {available:false} : {available:true,totals:home.totals,scope:"This client profile",sourceKey:client+":"+account.id,estimated:data.estimated,partial:data.partial}
         let exact=(data.providers || []).find(p => p.providerID === account.usageProvider)
         return {available:true,totals:exact ? exact.totals : data.totals,scope:exact ? account.usageProvider+" through "+account.provider : "All "+account.provider+" usage on this device",sourceKey:client+":"+(exact ? account.usageProvider : "device"),shared:!exact,estimated:data.estimated,partial:data.partial}
     }
-    property var overviewClients: {
-        let result=[]
-        let visibleClients=Array.from(new Set(root.accounts.map(a => a.provider)))
-        let codex=root.analyticsRows
-        if(codex.length && visibleClients.includes("Codex")) result.push({provider:"Codex",totals:codexUsage(codex)})
-        if(visibleClients.includes("OpenCode") && !root.hiddenProviders.includes("opencode") && root.openCodeAnalytics.status === "ok") result.push({provider:"OpenCode",totals:root.openCodeAnalytics.totals})
-        for(let client of root.clientUsage) if(visibleClients.includes(client.provider) && client.status === "ok" && !root.hiddenProviders.includes(root.logo(client.provider))) result.push(client)
-        return result
-    }
+    property var overviewClients: analyticsUsageClients.filter(client => root.accounts.some(account => account.provider === client.provider))
     property int visibleClientCount: new Set(root.accounts.map(a => a.provider)).size
     property string overviewHeading: root.accounts.length+" account"+(root.accounts.length===1?"":"s")+". "+visibleClientCount+" client"+(visibleClientCount===1?"":"s")+"."
     property var overviewTotals: usageSum(overviewClients.map(c => c.totals))
     property int quotaAccountCount: accounts.filter(a => (a.windows || []).length > 0).length
     property int attentionAccountCount: accounts.filter(a => ["login_required","forbidden","rate_limited"].includes(a.status)).length
     property string usagePeriodText: analyticsPeriod === "1" ? "Last 24 hours" : "Last "+analyticsPeriod+" days"
-    function usageCost(totals) { return totals.costUsd === 0 ? "—" : root.costText(totals.costUsd) }
+    function usageCost(totals, showEstimate) {
+        let value = root.analyticsCostText(totals.costUsd,typeof totals.costUsd === "number")
+        if (value === "-") return value
+        return (showEstimate !== false && totals.costEstimated ? "Est. " : "")+value+(totals.costComplete === false ? "+" : "")
+    }
+    function usageCostLabel(totals) {
+        return totals.costEstimated ? totals.costComplete === false ? "Known estimated cost" : "Estimated cost" : totals.costComplete === false ? "Known cost" : "Usage cost"
+    }
     function accountHasData(account) { return (account.windows || []).length>0 || (account.authKind === "free" && (account.freeModels || []).length>0) || root.hasUsageData(root.accountUsage(account)) }
     function hasUsageData(usage) { return !!usage.available }
     function authTier(account) {
@@ -104,10 +112,11 @@ ShellRoot {
         else for(let list of [api,other]) for(let i=0;i<list.length;i+=2) rows.push(list.slice(i,i+2))
         return rows
     }
-    function overviewGroups() {
+    function overviewGroups(sourceAccounts, monitor) {
+        let accounts = sourceAccounts || root.accounts
         let groups=[]
-        for(let account of root.accounts) {
-            let usage=root.accountUsage(account)
+        for(let account of accounts) {
+            let usage=monitor ? root.monitorAccountUsage(account) : root.accountUsage(account)
             let hasLimits=(account.windows || []).length>0
             let hasData=hasLimits || root.hasUsageData(usage)
             let group=groups.find(g => g.provider===account.provider)
@@ -136,7 +145,8 @@ ShellRoot {
         return "Limits not reported"
     }
 
-    property var accounts: allAccounts.filter(a => !removedProvider(a.provider) && !hiddenProviders.includes(logo(a.provider)) && !hiddenAccounts.includes(String(a.id)) && (!prefs.hideUnavailableAccounts || !root.usageReady || root.accountHasData(a)))
+    property var displayAccounts: allAccounts.filter(a => !removedProvider(a.provider) && !hiddenProviders.includes(logo(a.provider)) && !hiddenAccounts.includes(String(a.id)))
+    property var accounts: displayAccounts.filter(a => !prefs.hideUnavailableAccounts || !root.usageReady || root.accountHasData(a))
     function compactAccount(account) {
         return account.authKind === "free" || (!root.windowFor(account,300) && !root.windowFor(account,10080))
     }
@@ -144,7 +154,47 @@ ShellRoot {
     property var compactAccounts: accounts.filter(a => compactAccount(a))
     function extraWindows(account) { return (account.windows || []).filter(w => Number(w.minutes) !== 300 && Number(w.minutes) !== 10080) }
     function windowLabel(window) { return window.label || (window.minutes === 10080 ? "Weekly" : window.minutes === 300 ? "5-hour session" : window.minutes ? (window.minutes/60) + "h window" : "Quota") }
-    function windowValue(window) { return window.remainingUsd !== undefined ? "$" + Number(window.remainingUsd).toFixed(2) + " left" : root.remaining(window) < 0 ? "—" : Math.round(root.remaining(window)) + "%" }
+    function monitorWindows(account) {
+        let windows = account && account.windows || []
+        return prefs.hideApi ? windows.filter(w => [300,10080].includes(Number(w.minutes))) : windows
+    }
+    function monitorAccountUsage(account) {
+        let data=root.monitorAnalyticsData || ({})
+        let rows=(data.samples || []).filter(row => !hiddenProviders.includes(logo(row.provider)) && !hiddenAccounts.includes(String(row.id)))
+        return root.accountUsage(account,{rows:rows,openCode:data.openCode || ({status:"not_detected",models:[]}),clients:data.clients || []})
+    }
+    function monitorAccountHasData(account) {
+        return root.monitorWindows(account).length > 0 || (account.authKind === "free" && (account.freeModels || []).length > 0) || root.hasUsageData(root.monitorAccountUsage(account))
+    }
+    function monitorAccountVisible(account) {
+        if (!root.monitorAnalyticsReady && !root.monitorWindows(account).length && !(account.authKind === "free" && (account.freeModels || []).length)) return false
+        if (!root.monitorAccountHasData(account)) return false
+        if (!prefs.hideApi) return true
+        return root.authTier(account) === 0 && root.monitorWindows(account).length > 0
+    }
+    property var monitorAccounts: displayAccounts.filter(account => root.monitorAccountVisible(account))
+    property var monitorQuotaAccounts: monitorAccounts.filter(a => !compactAccount(a))
+    property var monitorAccountGroups: overviewGroups(monitorAccounts, true)
+    property int monitorAccountCount: monitorAccounts.length
+    onMonitorAnalyticsDataChanged: Qt.callLater(syncDrawerRows)
+    onMonitorAnalyticsReadyChanged: Qt.callLater(syncDrawerRows)
+    function windowHasValue(window) {
+        if (!window) return false
+        if (window.remainingUsd !== undefined && window.remainingUsd !== null) {
+            let amount=Number(window.remainingUsd)
+            return isFinite(amount) && amount >= 0
+        }
+        return root.remaining(window) >= 0
+    }
+    function windowAmount(window) {
+        if (root.windowIsMoney(window)) return Number(window.remainingUsd)
+        return Math.max(0,Math.round(root.remaining(window)))
+    }
+    function windowIsMoney(window) {
+        if (!window || window.remainingUsd === undefined || window.remainingUsd === null) return false
+        let amount=Number(window.remainingUsd)
+        return isFinite(amount) && amount >= 0
+    }
     function compactTitle(account) { return account.authKind === "free" ? "" : (account.windows || []).length ? "Budget" : root.authLabel(account) }
     function compactValue(account) {
         if (account.status === "stale") return "Last known data"
@@ -195,10 +245,12 @@ ShellRoot {
     }
     function syncDrawerRows() {
         let rows=[]
-        for(let group of overviewAccountGroups) for(let row of group.rows) rows.push(row.map(item => String(item.account.id)))
+        for(let group of monitorAccountGroups) for(let row of group.rows) if(row.length) rows.push(row.map(item => String(item.account.id)))
         if(JSON.stringify(rows)!==JSON.stringify(drawerRows)) drawerRows=rows
     }
     onOverviewAccountGroupsChanged: Qt.callLater(syncDrawerRows)
+    onMonitorAccountGroupsChanged: Qt.callLater(syncDrawerRows)
+    Connections { target: prefs; function onHideApiChanged() { Qt.callLater(root.syncDrawerRows) } }
     property var hiddenProviders: parseList(prefs.hiddenProviders)
     property var hiddenAccounts: parseList(prefs.hiddenAccounts)
     function parseList(value) { try { let a = JSON.parse(value); return Array.isArray(a) ? a : [] } catch(e) { return [] } }
@@ -333,6 +385,7 @@ ShellRoot {
     function refreshView() {
         if (!reader.running) reader.running = true
         refreshAnalytics(true)
+        refreshMonitorAnalytics(true)
     }
     function dismissAll() { if (activeDropdown) activeDropdown.close(); settingsOpen = false; hide() }
     property var updateInfo: ({message:"No update check yet", installed:"", candidate:""})
@@ -364,6 +417,13 @@ ShellRoot {
     }
     property string analyticsPeriod: "7"
     property string analyticsMetric: "tokens"
+    property real analyticsMetricSwap: 1
+    onAnalyticsMetricChanged: {
+        if (prefs.motionStyle === "reduced") analyticsMetricSwap = 1
+        else { analyticsMetricSwap = 0; analyticsMetricSwapTimer.restart() }
+    }
+    Timer { id: analyticsMetricSwapTimer; interval: 70; onTriggered: root.analyticsMetricSwap = 1 }
+    Behavior on analyticsMetricSwap { enabled: prefs.motionStyle !== "reduced"; NumberAnimation { duration: root.dataDuration(0.42); easing.type: Easing.OutCubic } }
     property string analyticsClient: "all"
     property string analyticsVendor: "all"
     property var analyticsCache: ({})
@@ -402,6 +462,34 @@ ShellRoot {
         if (!force && cached && Date.now()-cached.updated < 30000) return
         analyticsError = ""; analyticsReader.requestedPeriod = analyticsPeriod; analyticsReader.running = true
     }
+    property double monitorAnalyticsUpdatedAt: 0
+    function refreshMonitorAnalytics(force) {
+        if (monitorAnalyticsReader.running) return
+        if (!force && monitorAnalyticsReady && Date.now()-monitorAnalyticsUpdatedAt < 30000) return
+        monitorAnalyticsError = ""
+        monitorAnalyticsReader.running = true
+    }
+    Process {
+        id: monitorAnalyticsReader
+        command: [Quickshell.env("HOME") + "/.local/bin/aether", "analytics", "1"]
+        onExited: (code, status) => {
+            if (code !== 0) {
+                root.monitorAnalyticsReady = true
+                root.monitorAnalyticsError = "Could not refresh 24-hour local usage."
+            }
+        }
+        stdout: StdioCollector { onStreamFinished: {
+            try {
+                root.monitorAnalyticsData = JSON.parse(text)
+                root.monitorAnalyticsUpdatedAt = Date.now()
+                root.monitorAnalyticsReady = true
+                root.monitorAnalyticsError = ""
+            } catch(e) {
+                root.monitorAnalyticsReady = true
+                root.monitorAnalyticsError = "Could not read 24-hour local usage."
+            }
+        } }
+    }
     property var analyticsRows: {
         return analyticsSamples.filter(a => !hiddenProviders.includes(logo(a.provider)) && !hiddenAccounts.includes(String(a.id)))
     }
@@ -430,7 +518,7 @@ ShellRoot {
     }
     // Normalize timelines once so the chart and model table share the same scope.
     property var analyticsAllSamples: {
-        let samples = analyticsRows.map(row => Object.assign({},row,{client:"Codex",steps:row.requestCount,costUsd:row.knownCostUsd === undefined ? row.estimatedCostUsd : row.knownCostUsd}))
+        let samples = analyticsRows.map(row => Object.assign({},row,{client:"Codex",steps:row.requestCount,costUsd:row.knownCostUsd === undefined ? row.estimatedCostUsd : row.knownCostUsd,costEstimated:row.costEstimated !== false}))
         if (!hiddenProviders.includes("opencode") && (openCodeAnalytics.timeline || {}).status === "ok")
             samples = samples.concat((openCodeAnalytics.timeline.samples || []).map(row => Object.assign({},row,{client:"OpenCode"})))
         for (let client of clientUsage) {
@@ -450,24 +538,26 @@ ShellRoot {
         for (let sample of analyticsScopedSamples) {
             let modelName = sample.modelID || "Unknown model"
             let key = byModel ? JSON.stringify([sample.client,sample.providerID,modelName]) : analyticsClient === "all" ? sample.client : sample.providerID
-            if (!groups[key]) groups[key] = {id:key,name:byModel ? (analyticsClient === "all" ? sample.client+" · " : "")+sample.providerID+"/"+modelName : key,provider:sample.client,total:0,values:({}),color:byModel ? analyticsModelColor(key,sample.client) : analyticsClient === "all" || analyticsVendors.length <= 1 ? providerColor(sample.client) : analyticsModelColor(key,sample.client)}
+            if (!groups[key]) groups[key] = {id:key,name:byModel ? (analyticsClient === "all" ? sample.client+" · " : "")+sample.providerID+"/"+modelName : key,provider:sample.client,total:0,values:({}),estimated:({}),color:byModel ? analyticsModelColor(key,sample.client) : analyticsClient === "all" || analyticsVendors.length <= 1 ? providerColor(sample.client) : analyticsModelColor(key,sample.client)}
             let value = analyticsMetric === "cost" ? sample.costUsd : sample.totalTokens
             if (typeof value !== "number" || !isFinite(value)) continue
             let time = Math.floor(Number(sample.time)/interval)*interval
             groups[key].values[time] = (groups[key].values[time] || 0)+value
             groups[key].total += value
+            if (sample.costEstimated) groups[key].estimated[time] = true
         }
         let ranked = Object.values(groups).filter(group => Object.keys(group.values).length).sort((a,b) => b.total-a.total || a.name.localeCompare(b.name))
         if (byModel && ranked.length > 6) {
-            let other = {id:"other",name:"Other",color:muted,total:0,values:({})}
+            let other = {id:"other",name:"Other",color:muted,total:0,values:({}),estimated:({})}
             for (let group of ranked.slice(5)) for (let [time,value] of Object.entries(group.values)) {
                 other.values[time] = (other.values[time] || 0)+value; other.total += value
+                if (group.estimated[time]) other.estimated[time] = true
             }
             ranked = ranked.slice(0,5).concat([other])
         }
         return ranked.map(group => {
             let points = []
-            for (let time=start;time<=end;time+=interval) points.push({time:time,value:group.values[time] || 0})
+            for (let time=start;time<=end;time+=interval) points.push({time:time,value:group.values[time] || 0,estimated:!!group.estimated[time]})
             return {id:group.id,name:group.name,provider:group.provider,color:group.color,points:points}
         })
     }
@@ -541,7 +631,7 @@ ShellRoot {
         let rows=series.map(item => {
             let value=item.points[index] ? Number(item.points[index].value || 0) : 0
             let label=item.name || item.provider
-            return value > 0 ? label+"  "+(analyticsMetric === "cost" ? analyticsCostText(value,true) : countText(value)) : ""
+            return value > 0 ? label+"  "+(analyticsMetric === "cost" ? (item.points[index].estimated ? "Est. " : "")+analyticsCostText(value,true) : countText(value)) : ""
         }).filter(value => value.length)
         return [date,...rows].join("\n")
     }
@@ -553,8 +643,8 @@ ShellRoot {
         return value.toLocaleString()
     }
     function costText(value) {
-        if (value === null || value === undefined || !isFinite(Number(value))) return "—"
-        if (Number(value) === 0) return "—"
+        if (typeof value !== "number" || !isFinite(value) || value < 0) return "-"
+        if (value === 0) return "$0.00"
         if (Number(value) < 0.01) return "<$0.01"
         return "$" + Number(value).toFixed(2)
     }
@@ -566,7 +656,7 @@ ShellRoot {
     }
     onAnalyticsClientChanged: analyticsVendor = "all"
     onSettingsOpenChanged: if (settingsOpen) { pageSpring.jump(0); pageDataClock.jump(0); if (!reader.running) reader.running = true; refreshAnalytics(); if (settingsTab === "Updates") runUpdater("status") } else { settleSettingsPage(); if (activeDropdown) activeDropdown.close() }
-    Timer { interval: 30000; repeat: true; running: root.settingsOpen || root.opened; onTriggered: { root.now = Date.now(); root.refreshAnalytics(true) } }
+    Timer { interval: 30000; repeat: true; running: root.settingsOpen || root.opened; onTriggered: { root.now = Date.now(); root.refreshAnalytics(true); root.refreshMonitorAnalytics(true) } }
     HyprlandFocusGrab {
         id: menuGrab
         windows: [settingsPanel,drawer]
@@ -594,6 +684,7 @@ ShellRoot {
         }
         syncDrawerRows()
         Qt.callLater(root.refreshAnalytics)
+        Qt.callLater(root.refreshMonitorAnalytics)
         scheduleFullscreenRefresh()
         if (!reader.running) reader.running = true
         if (!brandReader.running) brandReader.running = true
@@ -614,7 +705,7 @@ ShellRoot {
         if (filename !== name + "-" + variant + ".png" || !/^[a-z0-9]{1,64}-(dark|light)\.png$/.test(filename)) return ""
         return Qt.resolvedUrl("brand-icons/" + filename)
     }
-    onOpenedChanged: if (opened && Date.now()-analyticsUpdatedAt > 30000) root.refreshAnalytics()
+    onOpenedChanged: if (opened) { if (Date.now()-analyticsUpdatedAt > 30000) root.refreshAnalytics(); root.refreshMonitorAnalytics() }
     property bool opened: false
     property bool pinned: false
     property double now: Date.now()
@@ -699,8 +790,9 @@ ShellRoot {
             value = instant ? targetValue : next
             retarget()
         }
-        // Let direction-dependent bindings settle before selecting the timing.
-        onTargetValueChanged: Qt.callLater(retarget)
+        // A child-owned timer coalesces binding changes and is cancelled if a
+        // transient delegate is destroyed before its retarget is evaluated.
+        onTargetValueChanged: retargetTimer.restart()
         onInstantChanged: retarget()
         Component.onCompleted: {
             value = animateInitial && !instant ? 0 : targetValue
@@ -712,6 +804,7 @@ ShellRoot {
             target: motion; property: "value"
             easing.type: motion.curve
         }
+        Timer { id: retargetTimer; interval: 1; onTriggered: motion.retarget() }
     }
     function unit(v) { return Math.max(0, Math.min(1, v)) }
     function smooth(t) { t = unit(t); return t*t*(3-2*t) }
@@ -761,12 +854,12 @@ ShellRoot {
     property color weeklyColor: tone("tertiary", lightTheme ? "#606060" : "#9b9b9b")
     property var drawerStages: {
         let next = 2
-        let ordered = drawerAccountIds.map(id => accounts.find(a => String(a.id)===id)).filter(Boolean)
+        let ordered = drawerAccountIds.map(id => monitorAccounts.find(a => String(a.id)===id)).filter(Boolean)
         let starts = ordered.map(account => {
             let start = next
             let compact = compactAccount(account)
             let status = account.status !== "ok" ? 1 : 0
-            next += compact ? 3 + (account.windows || []).length : 2 + status + (rings ? 2 + root.extraWindows(account).length : (account.windows || []).length)
+            next += compact ? 3 + root.monitorWindows(account).length : 2 + status + (rings ? 2 + root.monitorWindows(account).filter(w => Number(w.minutes) !== 300 && Number(w.minutes) !== 10080).length : root.monitorWindows(account).length)
             return start
         })
         let footer = Math.max(3,next)
@@ -786,7 +879,7 @@ ShellRoot {
         return w && w.remaining !== null && w.remaining !== undefined && isFinite(Number(w.remaining)) ? Math.max(0, Math.min(100, Number(w.remaining))) : -1
     }
     property bool settingsOpen: false
-    Settings { id: prefs; location: "file:" + (Quickshell.env("XDG_CONFIG_HOME") || Quickshell.env("HOME") + "/.config") + "/quickshell/aether/preferences.ini"; category: "AetherUI"; property bool followTheme: true; property bool hoverEnabled: true; property bool fullscreenOverride: false; property int motionMs: 240; property int dataMotionMs: 450; property int dismissDelay: 350; property int drawerWidth: 390; property int layoutWidth: 360; property int cacheSeconds: 5; property string viewMode: "grid"; property string hotspot: "top-right"; property bool staggerEnabled: true; property string hiddenProviders: "[]"; property string hiddenAccounts: "[]"; property string chartMode: "line"; property string analyticsBarsView: "daily"; property int hotspotSize: 40; property int hotspotRevision: 0; property string fontChoice: "auto"; property int cardRadius: 24; property string colorScheme: "mono"; property bool edgeFades: true; property int fadeDepth: 28; property bool localShortcutsEnabled: true; property bool globalShortcutsEnabled: true; property string shortcutBindings: "{}"; property string bindSyntax: "conf"; property string motionStyle: "smooth"; property bool autoUpdate: false; property string updateChannel: "stable"; property int motionRevision: 0; property real trackpadSpeed: 1.6; property bool wispMotion: true; property bool hideUnavailableAccounts: false }
+    Settings { id: prefs; location: "file:" + (Quickshell.env("XDG_CONFIG_HOME") || Quickshell.env("HOME") + "/.config") + "/quickshell/aether/preferences.ini"; category: "AetherUI"; property bool followTheme: true; property bool hoverEnabled: true; property bool fullscreenOverride: false; property int motionMs: 240; property int dataMotionMs: 450; property int dismissDelay: 350; property int drawerWidth: 390; property int layoutWidth: 360; property int cacheSeconds: 5; property string viewMode: "grid"; property string hotspot: "top-right"; property bool staggerEnabled: true; property string hiddenProviders: "[]"; property string hiddenAccounts: "[]"; property string chartMode: "line"; property string analyticsBarsView: "daily"; property int hotspotSize: 40; property int hotspotRevision: 0; property string fontChoice: "auto"; property int cardRadius: 24; property string colorScheme: "mono"; property bool edgeFades: true; property int fadeDepth: 28; property bool localShortcutsEnabled: true; property bool globalShortcutsEnabled: true; property string shortcutBindings: "{}"; property string bindSyntax: "conf"; property string motionStyle: "smooth"; property bool autoUpdate: false; property string updateChannel: "stable"; property int motionRevision: 0; property real trackpadSpeed: 1.6; property bool wispMotion: true; property bool hideUnavailableAccounts: false; property bool hideApi: false }
     property bool hyprlandAvailable: Hyprland.eventSocketPath.length > 0
     property bool activeFullscreen: false
     property bool fullscreenKnown: false
@@ -917,6 +1010,89 @@ ShellRoot {
         }
     }
     component MText: Text { font.family: root.sans; color: root.foreground; font.pixelSize: 14; renderType: Text.QtRendering }
+    component AnimatedUsageValue: Item {
+        id: valueDisplay
+        property real amount: 0
+        property bool available: false
+        property bool loading: false
+        property bool money: false
+        property bool costComplete: true
+        property bool costEstimated: false
+        property bool moneyFixed: false
+        property string label: ""
+        property string prefix: ""
+        property string suffix: ""
+        property string emptyText: "-"
+        property int fontPixelSize: 31
+        property int fontWeight: Font.DemiBold
+        property real letterSpacing: -0.7
+        property string fontFamily: root.sans
+        property color textColor: root.foreground
+        property int horizontalAlignment: Text.AlignLeft
+        property int fontSizeMode: Text.FixedSize
+        property real minimumPixelSize: 8
+        property real phase: 0
+        readonly property bool activeSurface: root.opened || root.settingsOpen
+        readonly property real loadingProgress: waveShape.value
+        readonly property real numberProgress: numberReveal.value
+        readonly property string displayedValue: {
+            if (!available) return emptyText
+            let animatedAmount=amountMotion.value*numberReveal.value
+            let value=money ? moneyFixed ? "$"+animatedAmount.toFixed(2) : root.analyticsCostText(animatedAmount,true) : root.countText(Math.round(animatedAmount))
+            return prefix + (money && costEstimated ? "Est. " : "") + value + (money && !costComplete ? "+" : "") + suffix
+        }
+        implicitHeight: 42
+        Accessible.role: Accessible.StaticText
+        Accessible.name: label + " " + (loading ? "Loading" : displayedValue)
+        MotionValue { id: waveShape; targetValue: valueDisplay.activeSurface && valueDisplay.loading ? 1 : 0; dataMotion: true; factor: 0.8 }
+        MotionValue { id: numberReveal; targetValue: valueDisplay.activeSurface && !valueDisplay.loading ? 1 : 0; dataMotion: true; animateInitial: true; factor: 0.8 }
+        MotionValue { id: amountMotion; targetValue: valueDisplay.available ? valueDisplay.amount : 0; dataMotion: true }
+        NumberAnimation on phase {
+            from: 0; to: Math.PI*2; duration: 1000; loops: Animation.Infinite
+            running: valueDisplay.loading && valueDisplay.activeSurface && valueDisplay.visible && prefs.motionStyle !== "reduced"
+        }
+        Canvas {
+            id: valueWave
+            width: Math.min(54,Math.max(1,valueDisplay.width)); height: parent.height
+            x: (valueDisplay.width-width)*(valueDisplay.horizontalAlignment === Text.AlignRight ? 1 : valueDisplay.horizontalAlignment === Text.AlignHCenter ? 0.5 : 0)-8*numberReveal.value
+            opacity: 1-root.smooth(numberReveal.value/0.65)
+            visible: opacity > 0
+            property real phase: valueDisplay.phase
+            property real shape: waveShape.value
+            property color ink: root.foreground
+            property bool reduced: prefs.motionStyle === "reduced"
+            onPhaseChanged: requestPaint()
+            onShapeChanged: requestPaint()
+            onInkChanged: requestPaint()
+            onReducedChanged: requestPaint()
+            onPaint: {
+                let c=getContext("2d"); c.reset()
+                let length=14+34*shape
+                let amplitude=reduced ? 0 : 4.5*shape
+                c.strokeStyle=ink; c.lineWidth=2.5; c.lineCap="round"
+                c.beginPath()
+                for (let i=0;i<=48;i++) {
+                    let t=i/48
+                    let y=height*0.53+amplitude*Math.sin(t*Math.PI*4-phase)*Math.sin(t*Math.PI)
+                    if (i===0) c.moveTo(1,y)
+                    else c.lineTo(1+t*length,y)
+                }
+                c.stroke()
+            }
+        }
+        MText {
+            anchors.fill: parent
+            text: valueDisplay.displayedValue
+            opacity: root.smooth((numberReveal.value-0.35)/0.65)
+            visible: opacity > 0
+            transform: Translate { y: 8*(1-numberReveal.value) }
+            color: valueDisplay.textColor
+            font.family: valueDisplay.fontFamily; font.pixelSize: valueDisplay.fontPixelSize; font.weight: valueDisplay.fontWeight; font.letterSpacing: valueDisplay.letterSpacing
+            horizontalAlignment: valueDisplay.horizontalAlignment; verticalAlignment: Text.AlignVCenter
+            minimumPixelSize: valueDisplay.minimumPixelSize; fontSizeMode: valueDisplay.fontSizeMode; wrapMode: Text.NoWrap; elide: Text.ElideRight
+            Accessible.ignored: true
+        }
+    }
     component QuotaHint: ToolTip {
         id: hint
         popupType: Popup.Item
@@ -1322,10 +1498,11 @@ ShellRoot {
                         transform: Translate { y: (1 - sectionHeading.opacity) * 4 }
                         Layout.fillWidth: true
                         MText { text: "ACCOUNTS · REMAINING QUOTA"; color: root.muted; font.pixelSize: 10; font.weight: Font.DemiBold; font.letterSpacing: 0.6; Layout.fillWidth: true }
-                        MText { text: (root.accounts.length < 10 ? "0" : "") + root.accounts.length; color: root.muted; font.pixelSize: 12; font.family: root.monoFont }
+                        MText { text: (root.monitorAccountCount < 10 ? "0" : "") + root.monitorAccountCount; color: root.muted; font.pixelSize: 12; font.family: root.monoFont }
                     }
                     LoadingStatus { Layout.fillWidth: true; visible: !root.cacheReady; active: root.cacheLoading; text: "Reading cached accounts…"; opacity: root.stagger(1) }
-                    MText { opacity: root.stagger(2); visible: root.cacheReady && root.accounts.length === 0; text: prefs.hideUnavailableAccounts && root.allAccounts.length ? "No available accounts. Change visibility in Providers settings." : "No cached accounts. Run aether refresh."; color: root.muted; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                    LoadingStatus { Layout.fillWidth: true; visible: root.cacheReady && !root.monitorAnalyticsReady; active: root.monitorAnalyticsLoading; text: root.monitorAnalyticsError || "Reading 24-hour local usage…"; opacity: root.stagger(1) }
+                    MText { opacity: root.stagger(2); visible: root.cacheReady && root.monitorAnalyticsReady && root.monitorAccountCount === 0; text: prefs.hideApi && root.displayAccounts.length ? "No OAuth limits to show. Disable Hide API in Behaviour." : "No available accounts with limits or usage in the last 24 hours."; color: root.muted; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                     Repeater {
                         model: root.drawerRows
                         delegate: GridLayout {
@@ -1339,7 +1516,7 @@ ShellRoot {
                                 delegate: Loader {
                                     id: accountLoader
                                     required property string modelData
-                                    property var account: root.accounts.find(a => String(a.id) === modelData) || ({id:modelData,provider:"",name:"",windows:[]})
+                                    property var account: root.monitorAccounts.find(a => String(a.id) === modelData) || ({id:modelData,provider:"",name:"",windows:[]})
                                     property int accountIndex: root.drawerAccountIds.indexOf(modelData)
                                     Layout.fillWidth: true; Layout.fillHeight: true; Layout.minimumWidth: 0; Layout.preferredWidth: 1
                                     Layout.preferredHeight: item ? item.implicitHeight : 0
@@ -1401,7 +1578,7 @@ ShellRoot {
             }
             MText { opacity: root.stagger(accountCard.revealStage + 2); visible: accountCard.modelData.status !== "ok"; text: root.accountStatus(accountCard.modelData); color: root.danger; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
             Repeater {
-                model: accountCard.modelData.windows || []
+                model: root.monitorWindows(accountCard.modelData)
                 delegate: ColumnLayout {
                     required property var modelData
                     id: quota
@@ -1416,7 +1593,7 @@ ShellRoot {
                     RowLayout {
                         Layout.fillWidth: true; spacing: 6
                         MText { text: root.windowLabel(quota.modelData); font.pixelSize: 12; font.weight: Font.Medium; Layout.fillWidth: true }
-                        MText { text: root.windowValue(quota.modelData); color: quota.indicator; font.family: root.monoFont; font.pixelSize: 17; font.weight: Font.DemiBold; Layout.alignment: Qt.AlignRight }
+                        AnimatedUsageValue { amount: root.windowAmount(quota.modelData); available: root.windowHasValue(quota.modelData); loading: !root.cacheReady; money: root.windowIsMoney(quota.modelData); moneyFixed: true; suffix: root.windowIsMoney(quota.modelData) ? " left" : "%"; emptyText: "—"; label: root.windowLabel(quota.modelData); textColor: quota.indicator; fontFamily: root.monoFont; fontPixelSize: 17; horizontalAlignment: Text.AlignRight; Layout.alignment: Qt.AlignRight }
                     }
                     Rectangle {
                         Layout.fillWidth: true; implicitHeight: 6; radius: 3; color: root.track
@@ -1431,7 +1608,7 @@ ShellRoot {
         id: ringCard
         required property var modelData
         required property int index
-        property var account: root.quotaAccounts.find(a => String(a.id) === String(modelData)) || ({name:"",provider:"",windows:[],status:"ok"})
+        property var account: root.monitorQuotaAccounts.find(a => String(a.id) === String(modelData)) || ({name:"",provider:"",windows:[],status:"ok"})
         objectName: "drawer-account-" + (typeof modelData === "string" ? modelData : modelData.id)
         property int revealStage: root.drawerStages.accounts[index] || 2
         property var session: root.windowFor(account, 300)
@@ -1469,7 +1646,7 @@ ShellRoot {
                 id: ringFace
                 opacity: root.stagger(ringCard.revealStage + 2)
                 // Never let the layout independently stretch the two axes.
-                property real diameter: Math.max(1, Math.min(root.quotaAccounts.length === 1 ? 124 : 116, Math.floor(ringCard.width - 20)))
+                property real diameter: Math.max(1, Math.min(root.monitorQuotaAccounts.length === 1 ? 124 : 116, Math.floor(ringCard.width - 20)))
                 property real strokeSize: diameter * 0.05
                 property real outerRadius: diameter * 0.40
                 property real innerRadius: diameter * (37 / 120)
@@ -1526,14 +1703,12 @@ ShellRoot {
                         x: (parent.width - width) / 2
                         y: -height - 8
                     }
-                    MText {
+                    AnimatedUsageValue {
                         width: parent.width; height: Math.max(1, Math.floor(ringFace.diameter * 0.19))
-                        horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
-                        text: ringCard.weekLeft < 0 ? "—" : Math.round(ringCard.weekLeft) + "%"
-                        font.weight: Font.DemiBold
-                        font.pixelSize: Math.max(6, Math.floor(ringFace.diameter * 0.17))
-                        minimumPixelSize: 4; fontSizeMode: Text.Fit
-                        wrapMode: Text.NoWrap; color: root.foreground
+                        amount: Math.max(0,ringCard.weekLeft); available: ringCard.weekLeft >= 0; loading: !root.cacheReady
+                        suffix: "%"; emptyText: "—"; label: "Weekly"; fontFamily: root.monoFont
+                        fontPixelSize: Math.max(6, Math.floor(ringFace.diameter * 0.17)); minimumPixelSize: 4; fontSizeMode: Text.Fit
+                        horizontalAlignment: Text.AlignHCenter
                     }
                     MText {
                         width: parent.width; height: Math.max(1, Math.floor(ringFace.diameter * 0.105))
@@ -1548,7 +1723,7 @@ ShellRoot {
             Repeater {
                 model: [
                     { label: "Session", value: ringCard.sessionLeft, quota: ringCard.session, tint: root.sessionColor }
-                ].concat(root.extraWindows(ringCard.account).map(w => ({label:root.windowLabel(w),value:root.remaining(w),quota:w,tint:root.weeklyColor})))
+                ].concat(root.monitorWindows(ringCard.account).filter(w => Number(w.minutes) !== 300 && Number(w.minutes) !== 10080).map(w => ({label:root.windowLabel(w),value:root.remaining(w),quota:w,tint:root.weeklyColor})))
                 delegate: RowLayout {
                     required property var modelData
                     required property int index
@@ -1563,14 +1738,15 @@ ShellRoot {
                             text: root.resetText(modelData.quota ? modelData.quota.reset : null) + (modelData.quota && modelData.quota.shared ? " · Shared budget" : "")
                         }
                     }
-                    MText {
-                        text: modelData.quota ? root.windowValue(modelData.quota) : "—"
-                        color: modelData.tint; font.family: root.monoFont; font.pixelSize: 12
-                        font.weight: Font.DemiBold
+                    AnimatedUsageValue {
+                        amount: root.windowAmount(modelData.quota); available: root.windowHasValue(modelData.quota); loading: !root.cacheReady
+                        money: root.windowIsMoney(modelData.quota); moneyFixed: true; suffix: root.windowIsMoney(modelData.quota) ? " left" : "%"
+                        emptyText: "—"; label: modelData.label; textColor: modelData.tint; fontFamily: root.monoFont
+                        fontPixelSize: 12; fontWeight: Font.DemiBold; horizontalAlignment: Text.AlignRight
                     }
                 }
             }
-            MText { opacity: root.stagger(ringCard.revealStage + 4 + root.extraWindows(ringCard.account).length); visible: ringCard.account.status !== "ok"; Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter; color: root.danger; font.pixelSize: 11; wrapMode: Text.WordWrap; text: root.accountStatus(ringCard.account) }
+            MText { opacity: root.stagger(ringCard.revealStage + 4 + root.monitorWindows(ringCard.account).filter(w => Number(w.minutes) !== 300 && Number(w.minutes) !== 10080).length); visible: ringCard.account.status !== "ok"; Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter; color: root.danger; font.pixelSize: 11; wrapMode: Text.WordWrap; text: root.accountStatus(ringCard.account) }
         }
     }
     component DrawerUsageCard: Rectangle {
@@ -1610,13 +1786,13 @@ ShellRoot {
                 }
             }
             AccountUsageReading {
-                visible: !(apiKeyCard.modelData.windows || []).length && (!root.usageReady || root.hasUsageData(root.accountUsage(apiKeyCard.modelData)))
+                visible: !root.monitorWindows(apiKeyCard.modelData).length && (!root.monitorAnalyticsReady || root.hasUsageData(root.monitorAccountUsage(apiKeyCard.modelData)))
                 account: apiKeyCard.modelData; compact: true; monitor: true
                 Layout.fillHeight: true
                 opacity: root.stagger(apiKeyCard.revealStage + 2)
             }
             Repeater {
-                model: apiKeyCard.modelData.windows || []
+                model: root.monitorWindows(apiKeyCard.modelData)
                 delegate: ColumnLayout {
                     required property var modelData
                     required property int index
@@ -1625,7 +1801,7 @@ ShellRoot {
                     RowLayout {
                         Layout.fillWidth: true
                         MText { text: root.windowLabel(modelData); font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
-                        MText { text: root.windowValue(modelData); font.pixelSize: 11; font.family: root.monoFont }
+                        AnimatedUsageValue { amount: root.windowAmount(modelData); available: root.windowHasValue(modelData); loading: !root.cacheReady; money: root.windowIsMoney(modelData); moneyFixed: true; suffix: root.windowIsMoney(modelData) ? " left" : "%"; emptyText: "—"; label: root.windowLabel(modelData); fontFamily: root.monoFont; fontPixelSize: 11; horizontalAlignment: Text.AlignRight }
                     }
                     Rectangle { Layout.fillWidth: true; implicitHeight: 4; radius: 2; color: root.track
                         Rectangle { width: parent.width * Math.max(0,root.remaining(modelData))/100; height: parent.height; radius: 2; color: root.primary }
@@ -1636,65 +1812,6 @@ ShellRoot {
         }
         HoverHandler { id: compactHover }
         QuotaHint { parent: apiKeyCard; visible: root.opened && compactHover.hovered && apiKeyCard.modelData.authKind === "free"; text: root.compactHint(apiKeyCard.modelData); y: -height - 8; x: (parent.width-width)/2 }
-    }
-    component AnalyticsValue: Item {
-        id: valueDisplay
-        property real amount: 0
-        property bool available: false
-        property bool loading: false
-        property bool money: false
-        property int order: 0
-        property string label: ""
-        property real phase: 0
-        implicitHeight: 42
-        Accessible.role: Accessible.StaticText
-        Accessible.name: label + " " + (loading ? "Loading" : available ? money ? root.analyticsCostText(amount,true) : root.countText(amount) : "-")
-        MotionValue { id: waveShape; targetValue: valueDisplay.loading ? 1 : 0; dataMotion: true; factor: 0.8 }
-        MotionValue { id: numberReveal; targetValue: !valueDisplay.loading && valueDisplay.available ? 1 : 0; dataMotion: true; factor: 0.8 }
-        MotionValue { id: amountMotion; targetValue: valueDisplay.available ? valueDisplay.amount : 0; dataMotion: true }
-        NumberAnimation on phase {
-            from: 0; to: Math.PI*2; duration: 1000; loops: Animation.Infinite
-            running: valueDisplay.loading && root.settingsOpen && root.displayedSettingsTab === "Analytics" && prefs.motionStyle !== "reduced"
-        }
-        Canvas {
-            id: valueWave
-            width: 54; height: parent.height
-            x: -8*numberReveal.value
-            opacity: 1-root.smooth(numberReveal.value/0.65)
-            visible: opacity > 0
-            property real phase: valueDisplay.phase
-            property real shape: waveShape.value
-            property color ink: root.foreground
-            property bool reduced: prefs.motionStyle === "reduced"
-            onPhaseChanged: requestPaint()
-            onShapeChanged: requestPaint()
-            onInkChanged: requestPaint()
-            onReducedChanged: requestPaint()
-            onPaint: {
-                let c=getContext("2d"); c.reset()
-                let length=14+34*shape
-                let amplitude=reduced ? 0 : 4.5*shape
-                c.strokeStyle=ink; c.lineWidth=2.5; c.lineCap="round"
-                c.beginPath()
-                for (let i=0;i<=48;i++) {
-                    let t=i/48
-                    let y=height*0.53+amplitude*Math.sin(t*Math.PI*4-phase)*Math.sin(t*Math.PI)
-                    if (i===0) c.moveTo(1,y)
-                    else c.lineTo(1+t*length,y)
-                }
-                c.stroke()
-            }
-        }
-        MText {
-            anchors.fill: parent
-            text: valueDisplay.money ? root.analyticsCostText(amountMotion.value*root.pageDataProgress(valueDisplay.order),true) : root.countText(Math.round(amountMotion.value*root.pageDataProgress(valueDisplay.order)))
-            opacity: root.smooth((numberReveal.value-0.35)/0.65)
-            visible: opacity > 0
-            transform: Translate { y: 8*(1-numberReveal.value) }
-            font.pixelSize: 31; font.weight: Font.DemiBold; font.letterSpacing: -0.7
-            verticalAlignment: Text.AlignVCenter; elide: Text.ElideRight
-            Accessible.ignored: true
-        }
     }
     component Choice: Rectangle {
         id: choice
@@ -1953,28 +2070,34 @@ ShellRoot {
         property bool compact: false
         property bool monitor: false
         property bool narrow: compact && width < 220
-        property var usage: root.accountUsage(account)
+        property bool dataReady: monitor ? root.monitorAnalyticsReady : root.usageReady
+        property string dataError: monitor ? root.monitorAnalyticsError : root.analyticsError
+        property var usage: monitor ? root.monitorAccountUsage(account) : root.accountUsage(account)
         Layout.fillWidth: true; spacing: 7
         GridLayout {
-            visible: !!accountReading.usage.available
+            id: accountUsageGrid
+            property var totals: accountReading.usage.totals || ({})
+            visible: !!accountReading.usage.available || !accountReading.dataReady
             columns: accountReading.narrow ? 1 : 2; Layout.fillWidth: true; Layout.fillHeight: accountReading.monitor; columnSpacing: 16; rowSpacing: accountReading.monitor ? 16 : 8
             Repeater {
-                model: [{value:root.countText((accountReading.usage.totals || {}).totalTokens),label:(accountReading.usage.totals || {}).tokensComplete === false ? "Known tokens" : "Tokens"}, {value:root.usageCost(accountReading.usage.totals || {}),label:(accountReading.usage.totals || {}).costComplete === false ? "Known cost" : "Usage cost"}]
+                model: [
+                    {amount:accountUsageGrid.totals.totalTokens,available:typeof accountUsageGrid.totals.totalTokens === "number",money:false,label:accountUsageGrid.totals.tokensComplete === false ? "Known tokens" : "Tokens"},
+                    {amount:accountUsageGrid.totals.costUsd,available:typeof accountUsageGrid.totals.costUsd === "number",money:true,complete:accountUsageGrid.totals.costComplete !== false,estimated:accountUsageGrid.totals.costEstimated === true,label:root.usageCostLabel(accountUsageGrid.totals)}
+                ]
                 delegate: GridLayout {
                     required property var modelData
                     columns: 1; Layout.fillWidth: true; Layout.fillHeight: accountReading.monitor; columnSpacing: 6; rowSpacing: 4
                     Item { visible: accountReading.monitor; Layout.fillHeight: true }
-                    MText { objectName: "usage-value"; text: modelData.value; font.pixelSize: accountReading.monitor ? (accountReading.narrow ? 23 : 26) : accountReading.compact ? 22 : 24; font.weight: Font.DemiBold; Layout.fillWidth: true; elide: Text.ElideRight }
+                    AnimatedUsageValue {
+                        Layout.fillWidth: true; implicitHeight: accountReading.monitor ? 38 : 32
+                        amount: Number(modelData.amount || 0); available: modelData.available; loading: !accountReading.dataReady
+                        money: modelData.money; costComplete: modelData.complete !== false; costEstimated: modelData.estimated === true
+                        label: modelData.label; fontPixelSize: accountReading.monitor ? (accountReading.narrow ? 23 : 26) : accountReading.compact ? 22 : 24
+                    }
                     MText { text: modelData.label; font.pixelSize: 11; color: root.muted; Layout.fillWidth: true }
                     Item { visible: accountReading.monitor; Layout.fillHeight: true }
                 }
             }
-        }
-        ColumnLayout {
-            visible: !accountReading.usage.available && !root.usageReady
-            Layout.fillWidth: true; spacing: 7
-            SkeletonLine { Layout.fillWidth: true; implicitHeight: 15 }
-            SkeletonLine { Layout.preferredWidth: parent.width*0.65; implicitHeight: 9 }
         }
         MText {
             visible: !!accountReading.usage.available && !accountReading.monitor
@@ -1982,8 +2105,13 @@ ShellRoot {
             font.pixelSize: 10; color: root.muted; Layout.fillWidth: true; wrapMode: Text.WordWrap
         }
         MText {
-            visible: !accountReading.usage.available && root.usageReady
-            text: root.analyticsError ? "Local usage unavailable." : "No local usage recorded for this period."
+            visible: !!accountReading.usage.available && accountReading.monitor
+            text: "Last 24 hours · "+(accountReading.usage.scope || "Local usage")
+            font.pixelSize: 10; color: root.muted; Layout.fillWidth: true; wrapMode: Text.WordWrap
+        }
+        MText {
+            visible: !accountReading.usage.available && accountReading.dataReady
+            text: accountReading.dataError ? "Local usage unavailable." : accountReading.monitor ? "No local usage recorded in the last 24 hours." : "No local usage recorded for this period."
             font.pixelSize: 11; color: root.muted; Layout.fillWidth: true; wrapMode: Text.WordWrap
         }
     }
@@ -2020,7 +2148,7 @@ ShellRoot {
                         RowLayout {
                             Layout.fillWidth: true
                             MText { text: modelData.minutes===300 ? "Session" : root.windowLabel(modelData); font.pixelSize: 11; color: root.muted; Layout.fillWidth: true; elide: Text.ElideRight }
-                            MText { text: root.windowValue(modelData); font.pixelSize: 11 }
+                            AnimatedUsageValue { amount: root.windowAmount(modelData); available: root.windowHasValue(modelData); loading: !root.cacheReady; money: root.windowIsMoney(modelData); moneyFixed: true; suffix: root.windowIsMoney(modelData) ? " left" : "%"; emptyText: "—"; label: root.windowLabel(modelData); fontFamily: root.monoFont; fontPixelSize: 11; horizontalAlignment: Text.AlignRight }
                         }
                         Rectangle {
                             Layout.fillWidth: true; implicitHeight: 4; radius: 2; color: root.track
@@ -2052,8 +2180,8 @@ ShellRoot {
                 Layout.fillWidth: true; spacing: 5
                 RowLayout {
                     Layout.fillWidth: true
-                    MText { text: root.countText(modelData.totals.totalTokens)+" tokens"; font.pixelSize: 17; font.weight: Font.Medium; Layout.fillWidth: true }
-                    MText { text: root.usageCost(modelData.totals); font.pixelSize: 17 }
+                    AnimatedUsageValue { amount: modelData.totals.totalTokens; available: typeof modelData.totals.totalTokens === "number"; label: "Tokens"; suffix: " tokens"; fontPixelSize: 17; fontWeight: Font.Medium; Layout.fillWidth: true }
+                    AnimatedUsageValue { amount: Number(modelData.totals.costUsd || 0); available: typeof modelData.totals.costUsd === "number"; money: true; costComplete: modelData.totals.costComplete !== false; costEstimated: modelData.totals.costEstimated === true; label: root.usageCostLabel(modelData.totals); fontPixelSize: 17; horizontalAlignment: Text.AlignRight }
                 }
                 MText { text: modelData.scope+" · counted once"; font.pixelSize: 11; color: root.muted; Layout.fillWidth: true; wrapMode: Text.WordWrap }
             }
@@ -2261,12 +2389,12 @@ ShellRoot {
                                             ColumnLayout {
                                                 Layout.fillWidth: true; spacing: 4
                                                 Description { text: root.overviewTotals.tokensComplete ? "Tokens" : "Known tokens"; font.pixelSize: 12 }
-                                                Item { Layout.fillWidth: true; implicitHeight: 46; MText { visible: root.usageReady; text: root.overviewClients.length ? root.countText(root.overviewTotals.totalTokens*root.pageDataProgress(0)) : "—"; font.pixelSize: 38; font.weight: Font.DemiBold; font.letterSpacing: -1; width: parent.width; elide: Text.ElideRight } SkeletonLine { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; width: Math.min(parent.width*0.72,150); height: 26; visible: !root.usageReady } }
+                                                AnimatedUsageValue { Layout.fillWidth: true; implicitHeight: 46; amount: root.overviewTotals.totalTokens; fontPixelSize: 38; letterSpacing: -1; label: "Tokens"; emptyText: "—"; loading: !root.usageReady && !root.analyticsError; available: root.usageReady && root.overviewClients.length > 0 && typeof root.overviewTotals.totalTokens === "number" }
                                             }
                                             ColumnLayout {
                                                 Layout.fillWidth: true; spacing: 4
-                                                Description { text: root.overviewTotals.costComplete ? "Usage cost" : "Known usage cost"; font.pixelSize: 12 }
-                                                Item { Layout.fillWidth: true; implicitHeight: 46; MText { visible: root.usageReady; text: root.overviewClients.length ? root.usageCost(root.overviewTotals) : "—"; font.pixelSize: 32; font.weight: Font.DemiBold; font.letterSpacing: -1; width: parent.width; elide: Text.ElideRight } SkeletonLine { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; width: Math.min(parent.width*0.72,150); height: 26; visible: !root.usageReady } }
+                                                Description { text: root.usageCostLabel(root.overviewTotals); font.pixelSize: 12 }
+                                                AnimatedUsageValue { Layout.fillWidth: true; implicitHeight: 46; amount: Number(root.overviewTotals.costUsd || 0); fontPixelSize: 32; letterSpacing: -1; label: "Usage cost"; money: true; costComplete: root.overviewTotals.costComplete !== false; costEstimated: root.overviewTotals.costEstimated === true; loading: !root.usageReady && !root.analyticsError; available: root.usageReady && root.overviewClients.length > 0 && typeof root.overviewTotals.costUsd === "number" }
                                             }
                                         }
                                         Flow {
@@ -2471,7 +2599,7 @@ ShellRoot {
                                                                     RowLayout {
                                                                         Layout.fillWidth: true
                                                                         MText { text: miniQuota.modelData.label; font.pixelSize: 10; color: root.muted; Layout.fillWidth: true }
-                                                                        MText { text: miniQuota.modelData.value < 0 ? "—" : Math.round(miniQuota.modelData.value) + "%"; font.family: root.monoFont; font.pixelSize: 11; color: miniQuota.modelData.tint }
+                                                                        AnimatedUsageValue { amount: Math.max(0,miniQuota.modelData.value); available: miniQuota.modelData.value >= 0; loading: !root.cacheReady; suffix: "%"; emptyText: "—"; label: miniQuota.modelData.label; fontFamily: root.monoFont; fontPixelSize: 11; textColor: miniQuota.modelData.tint; horizontalAlignment: Text.AlignRight }
                                                                     }
                                                                     Rectangle {
                                                                         Layout.fillWidth: true; implicitHeight: 4; radius: 2; color: root.track
@@ -2486,7 +2614,7 @@ ShellRoot {
                                                                 required property var modelData
                                                                 Layout.fillWidth: true
                                                                 Description { text: root.windowLabel(modelData); font.pixelSize: 11 }
-                                                                MText { text: root.windowValue(modelData); font.pixelSize: 11; font.family: root.monoFont }
+                                                                AnimatedUsageValue { amount: root.windowAmount(modelData); available: root.windowHasValue(modelData); loading: !root.cacheReady; money: root.windowIsMoney(modelData); moneyFixed: true; suffix: root.windowIsMoney(modelData) ? " left" : "%"; emptyText: "—"; label: root.windowLabel(modelData); fontFamily: root.monoFont; fontPixelSize: 11; horizontalAlignment: Text.AlignRight }
                                                             }
                                                         }
                                                         AccountUsageReading { account: accountRow.modelData; compact: true }
@@ -2536,11 +2664,13 @@ ShellRoot {
                                             required property int index
                                             property var amount: modelData === "tokens" ? root.analyticsUsageTotals.totalTokens : modelData === "cost" ? root.analyticsUsageTotals.costUsd : root.analyticsUsageTotals.steps
                                             Layout.fillWidth: true; spacing: 5
-                                            Description { text: modelData === "tokens" ? root.analyticsUsageTotals.tokensComplete ? "Tokens" : "Known tokens" : modelData === "cost" ? root.analyticsUsageTotals.costComplete ? "Usage cost" : "Known usage cost" : "Model steps"; font.pixelSize: 12 }
-                                            AnalyticsValue {
+                                            Description { text: modelData === "tokens" ? root.analyticsUsageTotals.tokensComplete ? "Tokens" : "Known tokens" : modelData === "cost" ? root.usageCostLabel(root.analyticsUsageTotals) : "Model steps"; font.pixelSize: 12 }
+                                            AnimatedUsageValue {
                                                 Layout.fillWidth: true
-                                                amount: Number(parent.amount || 0); order: index; money: modelData === "cost"
-                                                label: modelData === "tokens" ? "Tokens" : modelData === "cost" ? "Usage cost" : "Model steps"
+                                                amount: Number(parent.amount || 0); money: modelData === "cost"
+                                                costComplete: root.analyticsUsageTotals.costComplete !== false
+                                                costEstimated: root.analyticsUsageTotals.costEstimated === true
+                                                label: modelData === "tokens" ? "Tokens" : modelData === "cost" ? root.usageCostLabel(root.analyticsUsageTotals) : "Model steps"
                                                 loading: !root.usageReady && !root.analyticsError
                                                 available: root.usageReady && typeof parent.amount === "number" && (root.analyticsUsageTotals.steps > 0 || root.analyticsUsageTotals.totalTokens > 0)
                                             }
@@ -2569,6 +2699,8 @@ ShellRoot {
                                     Item {
                                         id: analyticsGraph
                                         Layout.fillWidth: true; implicitHeight: 238
+                                        opacity: root.analyticsMetricSwap
+                                        transform: Translate { y: 4 * (1 - root.analyticsMetricSwap) }
                                         property var series: root.analyticsChartSeries
                                         property var targetSeries: []
                                         property var previousSeries: []
@@ -2712,7 +2844,7 @@ ShellRoot {
                                             visible: opacity > 0; color: root.muted
                                             Behavior on opacity { NumberAnimation { duration: root.controlDuration() } }
                                             font.pixelSize: 12; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap
-                                            text: !root.usageReady ? "Reading local usage…" : root.analyticsError ? root.analyticsError : root.analyticsMetric === "cost" && root.analyticsScopedSamples.length ? root.analyticsChartSeries.length ? "Recorded cost is $0.00 for this period." : "No pricing available for these models." : "No recorded activity for this period."
+                                            text: !root.usageReady ? "Reading local usage…" : root.analyticsError ? root.analyticsError : root.analyticsMetric === "cost" && root.analyticsScopedSamples.length ? root.analyticsChartSeries.length ? "Usage cost is $0.00 for this period." : "No pricing available for these models." : "No recorded activity for this period."
                                         }
                                         MouseArea {
                                             anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.NoButton
@@ -2760,8 +2892,8 @@ ShellRoot {
                                                 Layout.fillWidth: true; spacing: 9
                                                 ProviderIcon { name: root.logo(modelData.provider); Layout.preferredWidth: 18; Layout.preferredHeight: 18 }
                                                 MText { text: modelData.provider; Layout.fillWidth: true; elide: Text.ElideRight; font.weight: Font.Medium }
-                                                MText { text: root.countText(modelData.totals.totalTokens); font.weight: Font.DemiBold; Layout.preferredWidth: 80; horizontalAlignment: Text.AlignRight }
-                                                MText { text: root.analyticsCostText(modelData.totals.costUsd,typeof modelData.totals.costUsd === "number"); font.pixelSize: 12; color: root.muted; Layout.preferredWidth: 100; horizontalAlignment: Text.AlignRight }
+                                                AnimatedUsageValue { amount: modelData.totals.totalTokens; available: typeof modelData.totals.totalTokens === "number"; label: modelData.provider+" tokens"; fontPixelSize: 14; Layout.preferredWidth: 80; horizontalAlignment: Text.AlignRight }
+                                                AnimatedUsageValue { amount: Number(modelData.totals.costUsd || 0); available: typeof modelData.totals.costUsd === "number"; money: true; costComplete: modelData.totals.costComplete !== false; costEstimated: modelData.totals.costEstimated === true; label: modelData.provider+" cost"; fontPixelSize: 12; textColor: root.muted; Layout.preferredWidth: 100; horizontalAlignment: Text.AlignRight }
                                             }
                                             RowLayout {
                                                 Layout.fillWidth: true
@@ -2822,9 +2954,9 @@ ShellRoot {
                                             RowLayout {
                                                 Layout.fillWidth: true; spacing: 10
                                                 MText { text: modelData.client === "OpenCode" ? root.openCodeModelName(modelData) : modelData.modelID; Layout.fillWidth: true; elide: Text.ElideMiddle; font.pixelSize: 13; font.weight: Font.Medium }
-                                                MText { text: root.countText(modelData.totalTokens); font.pixelSize: 12; Layout.preferredWidth: 74; horizontalAlignment: Text.AlignRight }
+                                                AnimatedUsageValue { amount: modelData.totalTokens; available: typeof modelData.totalTokens === "number"; label: modelData.modelID+" tokens"; fontPixelSize: 12; Layout.preferredWidth: 74; horizontalAlignment: Text.AlignRight }
                                                 MText { text: (100*Number(modelData.totalTokens || 0)/Math.max(1,Number(root.analyticsUsageTotals.totalTokens || 0))).toFixed(1)+"%"; color: root.muted; font.pixelSize: 12; Layout.preferredWidth: 50; horizontalAlignment: Text.AlignRight; visible: analyticsContent.width >= 500 }
-                                                MText { text: root.analyticsCostText(modelData.costUsd,typeof modelData.costUsd === "number"); font.pixelSize: 12; Layout.preferredWidth: 86; horizontalAlignment: Text.AlignRight }
+                                                AnimatedUsageValue { amount: Number(modelData.costUsd || 0); available: typeof modelData.costUsd === "number"; money: true; costComplete: modelData.costComplete !== false; costEstimated: modelData.costEstimated === true; label: modelData.modelID+" cost"; fontPixelSize: 12; Layout.preferredWidth: 86; horizontalAlignment: Text.AlignRight }
                                             }
                                             Description { text: modelData.client+" · "+modelData.providerID+" · "+root.countText(modelData.steps)+" steps · "+root.countText(modelData.cachedInputTokens)+" cached"; font.pixelSize: 10 }
                                             Rectangle { Layout.fillWidth: true; implicitHeight: 2; color: "transparent"
@@ -2833,7 +2965,7 @@ ShellRoot {
                                             Description { visible: modelData.client === "OpenCode" && !!root.openCodeObservation(modelData).observation && !!root.openCodeObservation(modelData).observation.limitObservedAt; text: root.freeLimitText(root.openCodeObservation(modelData)); font.pixelSize: 11 }
                                         }
                                     }
-                                    Description { visible: !root.openCodeModels.length; text: "No model activity recorded in this period."; font.pixelSize: 12 }
+                                    Description { visible: !root.analyticsModels.length; text: "No model activity recorded in this period."; font.pixelSize: 12 }
                                     Description { visible: !!root.openCodeAnalytics.modelsTruncated; text: "Showing the first 256 models. Totals include all models."; font.pixelSize: 11 }
                                 }
                                 ColumnLayout {
@@ -2848,7 +2980,7 @@ ShellRoot {
                                             RowLayout {
                                                 Layout.fillWidth: true; spacing: 10
                                                 MText { text: modelData.name || modelData.id; Layout.fillWidth: true; elide: Text.ElideMiddle; font.pixelSize: 13 }
-                                                MText { text: root.countText(modelData.input+modelData.output); font.pixelSize: 12 }
+                                                AnimatedUsageValue { amount: modelData.input+modelData.output; available: true; label: (modelData.name || modelData.id)+" tokens"; fontPixelSize: 12; horizontalAlignment: Text.AlignRight }
                                             }
                                             Description { text: (modelData.authKind === "api_key" ? "API key · " : "")+root.countText(modelData.requests)+" requests · "+root.countText(modelData.input)+" input · "+root.countText(modelData.output)+" output"; font.pixelSize: 11 }
                                         }
@@ -2860,12 +2992,16 @@ ShellRoot {
                                 RowLayout { opacity: root.pageStage(1); transform: ItemGrowth { stage: root.pageStage(1) }
                                     MText { text: "Hover activation"; Layout.fillWidth: true } MSwitch { checked: prefs.hoverEnabled; onToggled: prefs.hoverEnabled = checked } }
                                 RowLayout { opacity: root.pageStage(2); transform: ItemGrowth { stage: root.pageStage(2) }
-                                    MText { text: "Open in fullscreen"; Layout.fillWidth: true } MSwitch { checked: prefs.fullscreenOverride; onToggled: prefs.fullscreenOverride = checked } }
+                                    MText { text: "Hide API"; Layout.fillWidth: true } MSwitch { checked: prefs.hideApi; Accessible.name: "Hide API"; onToggled: { prefs.hideApi = checked; prefs.sync() } } }
                                 Description { opacity: root.pageStage(3); transform: ItemGrowth { stage: root.pageStage(3) }
+                                    text: "In the resource monitor, show OAuth 5-hour and weekly limits only. Overview, Analytics and Providers still show API accounts." }
+                                RowLayout { opacity: root.pageStage(4); transform: ItemGrowth { stage: root.pageStage(4) }
+                                    MText { text: "Open in fullscreen"; Layout.fillWidth: true } MSwitch { checked: prefs.fullscreenOverride; onToggled: prefs.fullscreenOverride = checked } }
+                                Description { opacity: root.pageStage(5); transform: ItemGrowth { stage: root.pageStage(5) }
                                     text: "Off by default. Keep the monitor closed while an app is fullscreen. Enable to allow it over fullscreen apps." }
-                                SectionTitle { opacity: root.pageStage(4); transform: ItemGrowth { stage: root.pageStage(4) }
+                                SectionTitle { opacity: root.pageStage(6); transform: ItemGrowth { stage: root.pageStage(6) }
                                     text: "Activation position" }
-                                Rectangle { opacity: root.pageStage(3); transform: ItemGrowth { stage: root.pageStage(3) }
+                                Rectangle { opacity: root.pageStage(6); transform: ItemGrowth { stage: root.pageStage(6) }
                                     
                                     Layout.fillWidth: true; implicitHeight: 144; radius: 20; color: root.cardColor
                                     GridLayout { anchors.fill: parent; anchors.margins: 12; columns: 3; rowSpacing: 6; columnSpacing: 6
@@ -2877,16 +3013,16 @@ ShellRoot {
                                 }
                                 Description { opacity: root.pageStage(4); transform: ItemGrowth { stage: root.pageStage(4) }
                                     text: prefs.hotspot.replace("-", " ") }
-                                RowLayout { opacity: root.pageStage(5); transform: ItemGrowth { stage: root.pageStage(5) }
-                                    MText { text: "Hotspot size · " + prefs.hotspotSize + " px"; Layout.fillWidth: true } MSlider { from: 32; to: 72; stepSize: 4; value: prefs.hotspotSize; onMoved: prefs.hotspotSize = Math.round(value) } }
-                                RowLayout { opacity: root.pageStage(6); transform: ItemGrowth { stage: root.pageStage(6) }
-                                    MText { text: "Dismiss delay · " + prefs.dismissDelay + " ms"; Layout.fillWidth: true } MSlider { from: 100; to: 1000; stepSize: 50; value: prefs.dismissDelay; onMoved: prefs.dismissDelay = Math.round(value) } }
                                 RowLayout { opacity: root.pageStage(7); transform: ItemGrowth { stage: root.pageStage(7) }
+                                    MText { text: "Hotspot size · " + prefs.hotspotSize + " px"; Layout.fillWidth: true } MSlider { from: 32; to: 72; stepSize: 4; value: prefs.hotspotSize; onMoved: prefs.hotspotSize = Math.round(value) } }
+                                RowLayout { opacity: root.pageStage(8); transform: ItemGrowth { stage: root.pageStage(8) }
+                                    MText { text: "Dismiss delay · " + prefs.dismissDelay + " ms"; Layout.fillWidth: true } MSlider { from: 100; to: 1000; stepSize: 50; value: prefs.dismissDelay; onMoved: prefs.dismissDelay = Math.round(value) } }
+                                RowLayout { opacity: root.pageStage(9); transform: ItemGrowth { stage: root.pageStage(9) }
                                     MText { text: "Cache refresh · " + prefs.cacheSeconds + " s"; Layout.fillWidth: true } MSlider { from: 2; to: 30; stepSize: 1; value: prefs.cacheSeconds; onMoved: prefs.cacheSeconds = Math.round(value) } }
-                                Description { opacity: root.pageStage(8); transform: ItemGrowth { stage: root.pageStage(8) }
+                                Description { opacity: root.pageStage(10); transform: ItemGrowth { stage: root.pageStage(10) }
                                     text: "The daemon collects quotas every three minutes. This setting only changes how often the drawer reads its cache." }
-                                Choice { opacity: root.pageStage(9); transform: ItemGrowth { stage: root.pageStage(9) }
-                                    label: "Restore defaults"; onChosen: { prefs.followTheme=true; prefs.colorScheme="mono"; prefs.hoverEnabled=true; prefs.fullscreenOverride=false; prefs.motionMs=240; prefs.dataMotionMs=450; prefs.dismissDelay=350; prefs.layoutWidth=360; prefs.cacheSeconds=5; prefs.viewMode="grid"; prefs.hotspot="top-right"; prefs.staggerEnabled=true; prefs.hiddenProviders="[]"; prefs.hiddenAccounts="[]"; prefs.hideUnavailableAccounts=false; prefs.chartMode="line"; prefs.analyticsBarsView="daily"; prefs.hotspotSize=40; prefs.hotspotRevision=1; prefs.fontChoice="auto"; prefs.cardRadius=24; prefs.edgeFades=true; prefs.fadeDepth=28; prefs.localShortcutsEnabled=true; prefs.globalShortcutsEnabled=true; prefs.shortcutBindings="{}"; prefs.bindSyntax="conf"; prefs.motionStyle="smooth"; prefs.trackpadSpeed=1.6; prefs.wispMotion=true } }
+                                Choice { opacity: root.pageStage(11); transform: ItemGrowth { stage: root.pageStage(11) }
+                                    label: "Restore defaults"; onChosen: { prefs.followTheme=true; prefs.colorScheme="mono"; prefs.hoverEnabled=true; prefs.fullscreenOverride=false; prefs.motionMs=240; prefs.dataMotionMs=450; prefs.dismissDelay=350; prefs.layoutWidth=360; prefs.cacheSeconds=5; prefs.viewMode="grid"; prefs.hotspot="top-right"; prefs.staggerEnabled=true; prefs.hiddenProviders="[]"; prefs.hiddenAccounts="[]"; prefs.hideUnavailableAccounts=false; prefs.hideApi=false; prefs.chartMode="line"; prefs.analyticsBarsView="daily"; prefs.hotspotSize=40; prefs.hotspotRevision=1; prefs.fontChoice="auto"; prefs.cardRadius=24; prefs.edgeFades=true; prefs.fadeDepth=28; prefs.localShortcutsEnabled=true; prefs.globalShortcutsEnabled=true; prefs.shortcutBindings="{}"; prefs.bindSyntax="conf"; prefs.motionStyle="smooth"; prefs.trackpadSpeed=1.6; prefs.wispMotion=true } }
                             }
                             ColumnLayout {
                                 visible: root.displayedSettingsTab === "Shortcuts"; Layout.fillWidth: true; spacing: 14
