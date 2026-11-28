@@ -1,6 +1,7 @@
 //! Read only OpenCode's model and failure metadata. Prompts and credentials stay in its database.
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{params, Connection, OpenFlags};
 use serde::Serialize;
+use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     path::PathBuf,
@@ -116,6 +117,143 @@ pub(crate) async fn observations() -> Option<Observations> {
     .flatten()
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelSample {
+    time: u64,
+    #[serde(rename = "providerID")]
+    provider: String,
+    #[serde(rename = "modelID")]
+    model: String,
+    total_tokens: u64,
+    steps: u64,
+    cost_usd: Option<f64>,
+    cost_complete: bool,
+}
+
+// Materialize only the small usage projection. Repeated JSON reads then avoid
+// reparsing full messages and their content. Grouped results stay bounded.
+const MAX_TIMELINE_BUCKETS: i64 = 100_000;
+const SELECT_MODEL_USAGE: &str = "
+WITH messages AS MATERIALIZED (
+    SELECT jsonb_extract(CASE WHEN json_valid(data) THEN data ELSE '{}' END,
+                         '$.model', '$.tokens', '$.cost') AS data,
+           time_created / ?1 * ?2 AS bucket
+    FROM session_message
+    WHERE type = 'assistant' AND time_created >= ?3 AND time_created <= ?4
+), typed AS (
+    SELECT bucket, data,
+           CASE WHEN json_type(data, '$[0].providerID') = 'text'
+                THEN json_extract(data, '$[0].providerID') END AS provider,
+           CASE WHEN json_type(data, '$[0].id') = 'text'
+                THEN json_extract(data, '$[0].id') END AS model,
+           json_type(data, '$[1]') = 'object'
+             AND json_type(data, '$[1].input') = 'integer'
+             AND json_type(data, '$[1].output') = 'integer'
+             AND json_type(data, '$[1].reasoning') = 'integer'
+             AND json_type(data, '$[1].cache.read') = 'integer'
+             AND json_type(data, '$[1].cache.write') = 'integer'
+             AND json_extract(data, '$[1].input') >= 0
+             AND json_extract(data, '$[1].output') >= 0
+             AND json_extract(data, '$[1].reasoning') >= 0
+             AND json_extract(data, '$[1].cache.read') >= 0
+             AND json_extract(data, '$[1].cache.write') >= 0 AS valid_tokens,
+           CASE WHEN json_type(data, '$[2]') IN ('integer', 'real')
+                  AND json_extract(data, '$[2]') >= 0
+                THEN json_extract(data, '$[2]') END AS cost
+    FROM messages
+)
+SELECT bucket, provider, model,
+       SUM(CASE WHEN valid_tokens THEN
+           json_extract(data, '$[1].input')
+         + json_extract(data, '$[1].output')
+         + json_extract(data, '$[1].reasoning')
+         + json_extract(data, '$[1].cache.read')
+         + json_extract(data, '$[1].cache.write') ELSE 0 END),
+       SUM(CASE WHEN valid_tokens THEN 1 ELSE 0 END),
+       SUM(CASE WHEN valid_tokens THEN COALESCE(cost, 0) ELSE 0 END),
+       SUM(CASE WHEN valid_tokens AND cost IS NOT NULL THEN 1 ELSE 0 END),
+       COUNT(*) - SUM(CASE WHEN valid_tokens THEN 1 ELSE 0 END)
+FROM typed
+GROUP BY bucket, provider, model
+ORDER BY bucket, provider, model
+LIMIT ?5
+";
+
+fn read_model_usage(db: &Connection, days: u64, now: u64) -> rusqlite::Result<Value> {
+    let from = now.saturating_sub(days.clamp(1, 90) * 86400);
+    let step = if days <= 1 { 3600_i64 } else { 86400_i64 };
+    let step_ms = step * 1000;
+    let from_ms = i64::try_from(from.saturating_mul(1000)).unwrap_or(i64::MAX);
+    let now_ms = i64::try_from(now.saturating_mul(1000)).unwrap_or(i64::MAX);
+    let mut statement = db.prepare(SELECT_MODEL_USAGE)?;
+    let mut rows = statement.query(params![
+        step_ms,
+        step,
+        from_ms,
+        now_ms,
+        MAX_TIMELINE_BUCKETS + 1
+    ])?;
+    let mut buckets = Vec::new();
+    let mut partial = false;
+    let mut truncated = false;
+    let mut grouped_rows = 0;
+    while let Some(row) = rows.next()? {
+        grouped_rows += 1;
+        if grouped_rows > MAX_TIMELINE_BUCKETS {
+            partial = true;
+            truncated = true;
+            break;
+        }
+        let skipped = row.get::<_, i64>(7)?.max(0) as u64;
+        if skipped > 0 {
+            partial = true;
+        }
+        let identity = row
+            .get::<_, Option<String>>(1)?
+            .zip(row.get::<_, Option<String>>(2)?);
+        let Some((provider, model)) = identity.filter(|(provider, model)| {
+            !provider.is_empty() && provider.len() <= 256 && !model.is_empty() && model.len() <= 256
+        }) else {
+            partial = true;
+            continue;
+        };
+        let steps = u64::try_from(row.get::<_, i64>(4)?.max(0)).unwrap_or(0);
+        if steps == 0 {
+            continue;
+        }
+        let time = u64::try_from(row.get::<_, i64>(0)?.max(0)).unwrap_or(0);
+        let tokens = u64::try_from(row.get::<_, i64>(3)?.max(0)).unwrap_or(0);
+        let priced_steps = u64::try_from(row.get::<_, i64>(6)?.max(0)).unwrap_or(0);
+        let cost = row
+            .get::<_, f64>(5)
+            .ok()
+            .filter(|n| n.is_finite() && *n >= 0.0);
+        buckets.push(ModelSample {
+            time,
+            provider,
+            model,
+            total_tokens: tokens,
+            steps,
+            cost_usd: cost.filter(|_| priced_steps > 0),
+            cost_complete: priced_steps == steps && cost.is_some(),
+        });
+    }
+    Ok(
+        json!({"status":"ok","source":"opencode-local-model-metadata","interval":step,
+        "partial":partial,"truncated":truncated,"samples":buckets}),
+    )
+}
+
+/// Read model timelines only for analytics, independently of quota polling.
+pub(crate) async fn model_usage(days: u64, now: u64) -> Value {
+    tokio::task::spawn_blocking(move || read_model_usage(&open(database_path())?, days, now))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_else(|| json!({"status":"unavailable","samples":[]}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,5 +320,56 @@ mod tests {
         assert!(!path.exists());
         assert!(open(path.clone()).is_err());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn model_timeline_buckets_metadata_and_preserves_unknown_costs() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE session_message(type TEXT, data TEXT, time_created INTEGER)",
+        )
+        .unwrap();
+        let now = 10 * 86400;
+        let first = now - 3600;
+        for (time, provider, cost) in [
+            (first, "one", json!(0)),
+            (first + 600, "one", Value::Null),
+            (first, "two", json!(2)),
+            (first, "zzz", Value::Null),
+        ] {
+            let data = json!({"model":{"providerID":provider,"id":"same-name"},
+                "tokens":{"input":10,"output":3,"reasoning":2,"cache":{"read":5,"write":2}},
+                "cost":cost,"content":["private-prompt"]});
+            db.execute(
+                "INSERT INTO session_message VALUES ('assistant',?1,?2)",
+                (data.to_string(), (time * 1000) as i64),
+            )
+            .unwrap();
+        }
+        db.execute(
+            "INSERT INTO session_message VALUES ('assistant','broken',?1)",
+            [(first * 1000) as i64],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO session_message VALUES ('assistant','{}',?1)",
+            [((now + 1) * 1000) as i64],
+        )
+        .unwrap();
+        let daily = read_model_usage(&db, 7, now).unwrap();
+        let samples = daily["samples"].as_array().unwrap();
+        assert_eq!(samples.len(), 3);
+        assert_eq!(samples[0]["time"], 9 * 86400);
+        assert_eq!(samples[0]["totalTokens"], 44);
+        assert_eq!(samples[0]["costUsd"].as_f64(), Some(0.0));
+        assert_eq!(samples[0]["costComplete"], false);
+        assert_eq!(samples[1]["costUsd"].as_f64(), Some(2.0));
+        assert!(samples[2]["costUsd"].is_null());
+        assert_eq!(samples[2]["costComplete"], false);
+        assert_eq!(daily["partial"], true);
+        let hourly = read_model_usage(&db, 1, now).unwrap();
+        assert_eq!(hourly["interval"], 3600);
+        assert_eq!(hourly["samples"][0]["time"], first);
+        assert!(!hourly.to_string().contains("private"));
     }
 }

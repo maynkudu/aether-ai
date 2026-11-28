@@ -74,6 +74,7 @@ struct LocalMessage {
     response_id: Option<String>,
     role: Option<String>,
     provider: Option<String>,
+    model: Option<String>,
     timestamp: Option<UsageTime>,
     usage: Option<LocalTokens>,
 }
@@ -110,6 +111,7 @@ struct UsageTotals {
 struct UsageEntry {
     account: String,
     provider: String,
+    model: String,
     time: u64,
     input: u64,
     output: u64,
@@ -172,6 +174,7 @@ fn parse_usage_entry(
         UsageEntry {
             account: account.into(),
             provider,
+            model: safe_id(message.model).unwrap_or_else(|| "Unknown model".into()),
             time,
             input,
             output: if matches!(kind, ClientKind::Pi) {
@@ -348,9 +351,20 @@ fn query_client_usage(kind: ClientKind, roots: &[(String, PathBuf)], days: u64, 
     let providers: std::collections::BTreeSet<_> = entries.iter().map(|r| &r.provider).collect();
     let accounts: std::collections::BTreeSet<_> =
         roots.iter().map(|(account, _)| account).collect();
+    let step = if days <= 1 {3600} else {86400};
+    let mut samples: BTreeMap<_, Vec<&UsageEntry>> = BTreeMap::new();
+    for entry in &entries {
+        samples.entry((entry.time / step * step, &entry.account, &entry.provider, &entry.model)).or_default().push(entry);
+    }
     json!({"provider":kind.name(),"status":if any_records {"ok"} else if partial {"unavailable"} else {"empty"},
         "scope":"device","days":days.clamp(1,90),"updated":now,"partial":partial,"estimated":entries.iter().any(|r|r.estimated),
         "totals":aggregate_usage(entries.iter().copied(),partial),
+        "samples":samples.into_iter().map(|((time,account,provider,model),entries)|{
+            let mut sample=serde_json::to_value(aggregate_usage(entries.into_iter(),false)).unwrap_or_default();
+            sample["time"]=json!(time); sample["id"]=json!(account);
+            sample["providerID"]=json!(provider); sample["modelID"]=json!(model);
+            sample
+        }).collect::<Vec<_>>(),
         "providers":providers.iter().map(|provider|json!({"providerID":provider,"totals":aggregate_usage(entries.iter().copied().filter(|r|&r.provider==*provider),partial)})).collect::<Vec<_>>(),
         "accounts":accounts.iter().map(|account|json!({"id":account,"status":if recorded_accounts.contains(*account){"ok"}else{"empty"},"totals":aggregate_usage(entries.iter().copied().filter(|r|&r.account==*account),partial)})).collect::<Vec<_>>()})
 }
@@ -428,7 +442,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("aether-pi-usage-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
         let make = |provider: &str, output: u64, time: u64| {
-            json!({"type":"message","id":"entry","timestamp":time,"message":{"role":"assistant","provider":provider,"responseId":"same-response","usage":{"input":10,"output":output,"cost":{"total":0.5,"totalFromProvider":true}}}}).to_string()
+            json!({"type":"message","id":"entry","timestamp":time,"message":{"role":"assistant","provider":provider,"model":"model-one","responseId":"same-response","usage":{"input":10,"output":output,"cost":{"total":0.5,"totalFromProvider":true}}}}).to_string()
         };
         fs::write(root.join("one.jsonl"), make("custom", 5, 2000000000)).unwrap();
         fs::write(
@@ -453,6 +467,11 @@ mod tests {
         assert_eq!(result["totals"]["costUsd"], 0.5);
         assert_eq!(result["totals"]["tokensComplete"], true);
         assert_eq!(result["providers"].as_array().unwrap().len(), 1);
+        assert_eq!(result["samples"].as_array().unwrap().len(), 1);
+        assert_eq!(result["samples"][0]["modelID"], "model-one");
+        assert_eq!(result["samples"][0]["providerID"], "custom");
+        assert_eq!(result["samples"][0]["totalTokens"], result["totals"]["totalTokens"]);
+        assert_eq!(result["samples"][0]["costUsd"], result["totals"]["costUsd"]);
         fs::remove_dir_all(root).unwrap();
     }
 }
