@@ -25,7 +25,7 @@ class ClientUsage(unittest.TestCase):
             self.env.pop(key,None)
         for variable,folder in [('HOME','home'),('USERPROFILE','home'),('CODEX_HOME','codex'),('XDG_DATA_HOME','data'),('XDG_CONFIG_HOME','config'),('XDG_CACHE_HOME','cache'),('XDG_STATE_HOME','state'),('APPDATA','appdata'),('LOCALAPPDATA','local')]:
             self.env[variable]=str(self.root/folder)
-        self.env.update(CLAUDE_CONFIG_DIR=str(self.claude),AETHER_CLAUDE_HOMES=str(self.extra),PI_CODING_AGENT_DIR=str(self.pi),AETHER_OPENCODE_BIN=str(self.root/'missing-opencode'))
+        self.env.update(CLAUDE_CONFIG_DIR=str(self.claude),AETHER_CLAUDE_HOMES=str(self.extra),PI_CODING_AGENT_DIR=str(self.pi),AETHER_OPENCODE_BIN=str(self.root/'missing-opencode'),AETHER_DISABLE_PRICING_REFRESH='1')
         self.now=int(time.time())
 
     def tearDown(self):
@@ -90,6 +90,32 @@ class ClientUsage(unittest.TestCase):
         self.assertEqual({r['provider'] for r in rows},{'Claude Code','Pi'})
         self.assertEqual({r['usageProvider'] for r in rows},{'anthropic','test-upstream'})
         self.assertTrue(all(r['authKind']=='api_key' and not r['windows'] for r in rows))
+
+    def test_cached_model_pricing_estimates_missing_recorded_cost(self):
+        self.write(self.claude/'projects/test/session.jsonl', [{
+            'type':'assistant',
+            'timestamp':self.timestamp(),
+            'message':{
+                'id':'priced-message',
+                'model':'claude-opus-5',
+                'usage':{'input_tokens':10,'output_tokens':2},
+            },
+        }])
+        pricing=self.root/'cache/aether/model-pricing.json'
+        pricing.parent.mkdir(parents=True,exist_ok=True)
+        pricing.write_text(json.dumps({
+            'fingerprint':'fixture',
+            'fetchedAt':self.now,
+            'etag':'fixture-etag',
+            'models':{'anthropic/claude-opus-5':{
+                'input':5.0,'output':25.0,'cacheRead':0.5,'cacheWrite':6.25,
+            }},
+        }))
+        claude=next(c for c in self.cli('analytics','7')['clients'] if c['provider']=='Claude Code')
+        self.assertEqual(claude['totals']['totalTokens'],10)
+        self.assertAlmostEqual(claude['totals']['costUsd'],0.0001)
+        self.assertFalse(claude['totals']['costComplete'])
+        self.assertTrue(claude['estimated'])
 
     def test_missing_logs_are_empty_and_never_create_client_folders(self):
         clients=self.cli('analytics','7')['clients']

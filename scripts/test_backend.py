@@ -24,7 +24,7 @@ fn main(){
 }
 ''')
             subprocess.run(["rustc",str(source),"-o",str(fake)],check=True,timeout=90)
-            env=dict(os.environ,HOME=str(home),USERPROFILE=str(home),CODEX_HOME=str(p/"codex"),CLAUDE_CONFIG_DIR=str(p/"claude"),PI_CODING_AGENT_DIR=str(p/"pi"),XDG_CACHE_HOME=str(p/"cache"),XDG_STATE_HOME=str(p/"state"),XDG_DATA_HOME=str(p/"data"),APPDATA=str(p/"appdata"),LOCALAPPDATA=str(p/"local"),AETHER_OPENCODE_BIN=str(fake),AETHER_TEST_RESPONSES=str(p))
+            env=dict(os.environ,HOME=str(home),USERPROFILE=str(home),CODEX_HOME=str(p/"codex"),CLAUDE_CONFIG_DIR=str(p/"claude"),PI_CODING_AGENT_DIR=str(p/"pi"),XDG_CACHE_HOME=str(p/"cache"),XDG_STATE_HOME=str(p/"state"),XDG_DATA_HOME=str(p/"data"),APPDATA=str(p/"appdata"),LOCALAPPDATA=str(p/"local"),AETHER_OPENCODE_BIN=str(fake),AETHER_TEST_RESPONSES=str(p),AETHER_DISABLE_PRICING_REFRESH="1")
             for key in ["AETHER_T3_SETTINGS","AETHER_CODEX_HOMES","AETHER_CLAUDE_HOMES","AETHER_OPENCODE_AUTH","AETHER_OPENCODE_DB","OPENAI_API_KEY","CODEX_API_KEY"]:
                 env.pop(key,None)
             def cli(*args):

@@ -142,7 +142,8 @@ impl Tokens {
         Some(
             json!({"inputTokens":input,"cachedInputTokens":self.cache.read,"cacheWriteInputTokens":self.cache.write,
             "outputTokens":output,"reasoningTokens":self.reasoning,"totalTokens":input.checked_add(output)?,
-            "steps":steps,"costUsd":cost.filter(|n|n.is_finite() && *n>=0.0)}),
+            "steps":steps,"costUsd":cost.filter(|n|n.is_finite() && *n>=0.0),
+            "costComplete":cost.is_some_and(|n|n.is_finite() && n>=0.0),"costEstimated":false}),
         )
     }
 }
@@ -170,13 +171,47 @@ struct Statistics {
     models: Vec<ModelUsage>,
 }
 
+#[cfg(test)]
 fn normalize_statistics(value: Value, days: u64, from: u64, to: u64) -> Option<Value> {
+    normalize_statistics_with_pricing(
+        value,
+        days,
+        from,
+        to,
+        &super::pricing::PricingCatalog::default(),
+    )
+}
+
+fn normalize_statistics_with_pricing(
+    value: Value,
+    days: u64,
+    from: u64,
+    to: u64,
+    pricing: &super::pricing::PricingCatalog,
+) -> Option<Value> {
     let data: Statistics =
         serde_json::from_value(value.get("data").unwrap_or(&value).clone()).ok()?;
-    let totals = data.tokens.metrics(data.steps, data.cost)?;
+    let recorded_total = data.cost.filter(|cost| cost.is_finite() && *cost >= 0.0);
+    let mut totals = data.tokens.metrics(data.steps, recorded_total)?;
     let mut grouped = std::collections::BTreeMap::<(String, String), Value>::new();
     for model in data.models {
-        let metrics = model.tokens.metrics(model.steps, model.cost)?;
+        let recorded_cost = model.cost.filter(|cost| cost.is_finite() && *cost >= 0.0);
+        let estimated_cost = if recorded_cost.is_none_or(|cost| cost == 0.0) {
+            pricing.estimate_detailed(
+                &model.model.provider,
+                &model.model.id,
+                model.tokens.input.checked_add(model.tokens.cache.read)?,
+                model.tokens.cache.read,
+                model.tokens.cache.write,
+                model.tokens.output.checked_add(model.tokens.reasoning)?,
+            )
+        } else {
+            None
+        };
+        let (cost, estimated) =
+            super::pricing::prefer_catalogue_estimate(recorded_cost, estimated_cost);
+        let mut metrics = model.tokens.metrics(model.steps, cost)?;
+        metrics["costEstimated"] = json!(estimated);
         let key = (model.model.provider, model.model.id);
         if let Some(previous) = grouped.get_mut(&key) {
             for field in [
@@ -192,13 +227,46 @@ fn normalize_statistics(value: Value, days: u64, from: u64, to: u64) -> Option<V
                     .as_u64()?
                     .checked_add(metrics[field].as_u64()?)?);
             }
-            previous["costUsd"] = previous["costUsd"]
-                .as_f64()
-                .zip(metrics["costUsd"].as_f64())
-                .map(|(a, b)| json!(a + b))
-                .unwrap_or(Value::Null);
+            previous["costUsd"] = match (previous["costUsd"].as_f64(), metrics["costUsd"].as_f64())
+            {
+                (None, None) => Value::Null,
+                (a, b) => json!(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
+            };
+            previous["costComplete"] =
+                json!(previous["costComplete"] == true && metrics["costComplete"] == true);
+            previous["costEstimated"] =
+                json!(previous["costEstimated"] == true || metrics["costEstimated"] == true);
         } else {
             grouped.insert(key, metrics);
+        }
+    }
+    if totals["costUsd"].as_f64().is_none_or(|cost| cost == 0.0) {
+        let mut cost = None;
+        let mut complete = true;
+        let mut estimated = false;
+        let mut steps = 0_u64;
+        let mut tokens = 0_u64;
+        for model in grouped.values() {
+            if let Some(value) = model["costUsd"].as_f64() {
+                cost = Some(cost.unwrap_or(0.0) + value);
+            }
+            complete &= model["costComplete"] == true;
+            estimated |= model["costEstimated"] == true;
+            steps = steps.checked_add(model["steps"].as_u64()?)?;
+            tokens = tokens.checked_add(model["totalTokens"].as_u64()?)?;
+        }
+        if cost.is_some() {
+            totals["costUsd"] = json!(cost);
+            totals["costComplete"] = json!(
+                complete
+                    && steps == data.steps
+                    && tokens == totals["totalTokens"].as_u64()?
+            );
+            totals["costEstimated"] = json!(estimated);
+        } else if recorded_total.is_none() {
+            totals["costUsd"] = Value::Null;
+            totals["costComplete"] = json!(false);
+            totals["costEstimated"] = json!(false);
         }
     }
     let truncated = grouped.len() > 256;
@@ -218,6 +286,17 @@ fn normalize_statistics(value: Value, days: u64, from: u64, to: u64) -> Option<V
 }
 
 pub(crate) async fn statistics(days: u64) -> Value {
+    if !super::providers::opencode_present() {
+        return json!({"status":"not_detected"});
+    }
+    let pricing = super::pricing::load_and_refresh().await;
+    statistics_with_pricing(days, &pricing).await
+}
+
+pub(crate) async fn statistics_with_pricing(
+    days: u64,
+    pricing: &super::pricing::PricingCatalog,
+) -> Value {
     if !super::providers::opencode_present() {
         return json!({"status":"not_detected"});
     }
@@ -243,7 +322,7 @@ pub(crate) async fn statistics(days: u64) -> Value {
     .ok()
     .flatten();
     response
-        .and_then(|value| normalize_statistics(value, days, from, to))
+        .and_then(|value| normalize_statistics_with_pricing(value, days, from, to, pricing))
         .unwrap_or_else(|| json!({"status":"unavailable","days":days}))
 }
 
@@ -264,7 +343,9 @@ fn attach_statistics(row: &mut Value, statistics: &Value, previous: &Value) {
     }
     let mut steps = 0_u64;
     let mut tokens = 0_u64;
-    let mut cost = Some(0.0);
+    let mut cost = None;
+    let mut cost_complete = statistics["modelsTruncated"] != true;
+    let mut cost_estimated = false;
     for model in models {
         let Some(usage) = statistics["models"].as_array().and_then(|rows| {
             rows.iter().find(|r| {
@@ -275,7 +356,13 @@ fn attach_statistics(row: &mut Value, statistics: &Value, previous: &Value) {
         };
         steps = steps.saturating_add(usage["steps"].as_u64().unwrap_or(0));
         tokens = tokens.saturating_add(usage["totalTokens"].as_u64().unwrap_or(0));
-        cost = cost.zip(usage["costUsd"].as_f64()).map(|(a, b)| a + b);
+        if let Some(value) = usage["costUsd"].as_f64() {
+            cost = Some(cost.unwrap_or(0.0) + value);
+        } else {
+            cost_complete = false;
+        }
+        cost_complete &= usage["costComplete"] != false;
+        cost_estimated |= usage["costEstimated"] == true;
         model["activity"] = usage.clone();
     }
     row["activityStatus"] = json!(if statistics["modelsTruncated"] == true {
@@ -283,7 +370,7 @@ fn attach_statistics(row: &mut Value, statistics: &Value, previous: &Value) {
     } else {
         "ok"
     });
-    row["activity"] = json!({"days":7,"steps":steps,"totalTokens":tokens,"costUsd":cost,"updated":statistics["updated"]});
+    row["activity"] = json!({"days":7,"steps":steps,"totalTokens":tokens,"costUsd":cost,"costComplete":cost_complete,"costEstimated":cost_estimated,"updated":statistics["updated"]});
 }
 
 pub(crate) fn attach_observations(
@@ -405,6 +492,51 @@ mod tests {
         assert!(!stats.to_string().contains("private"));
         assert!(normalize_statistics(json!({"error":"unavailable"}), 7, 1, 2).is_none());
     }
+    #[test]
+    fn missing_cost_uses_catalogue_but_recorded_zero_and_partial_totals_survive() {
+        let tokens = json!({"input":10,"output":3,"reasoning":2,"cache":{"read":5,"write":2}});
+        let model = |id: &str, cost| json!({"model":{"id":id,"providerID":"openai"},"steps":1,"tokens":tokens,"cost":cost});
+        let price = super::super::pricing::fixture();
+        let value = json!({"steps":3,"tokens":{"input":30,"output":9,"reasoning":6,"cache":{"read":15,"write":6}},"models":[model("gpt-6.1-sol",Value::Null), model("free-custom",json!(0)), model("unpriced",Value::Null)]});
+        let stats = normalize_statistics_with_pricing(value.clone(), 7, 1, 2, &price).unwrap();
+        assert!((stats["totals"]["costUsd"].as_f64().unwrap() - 0.0000745).abs() < 1e-12);
+        assert_eq!(stats["totals"]["costEstimated"], true);
+        assert_eq!(stats["totals"]["costComplete"], false);
+        let mut cached_account =
+            json!({"freeModels":[{"providerID":"openai","modelID":"gpt-6.1-sol"}]});
+        attach_statistics(&mut cached_account, &stats, &Value::Null);
+        assert_eq!(cached_account["activity"]["costEstimated"], true);
+        assert_eq!(cached_account["activity"]["costComplete"], true);
+        assert!(
+            (cached_account["activity"]["costUsd"].as_f64().unwrap() - 0.0000745).abs() < 1e-12
+        );
+        let models = stats["models"].as_array().unwrap();
+        assert_eq!(
+            models
+                .iter()
+                .find(|m| m["modelID"] == "free-custom")
+                .unwrap()["costUsd"],
+            0.0
+        );
+        assert!(models.iter().find(|m| m["modelID"] == "unpriced").unwrap()["costUsd"].is_null());
+        let mut recorded = value;
+        recorded["cost"] = json!(0);
+        let stats = normalize_statistics_with_pricing(recorded, 7, 1, 2, &price).unwrap();
+        assert!((stats["totals"]["costUsd"].as_f64().unwrap() - 0.0000745).abs() < 1e-12);
+        assert_eq!(stats["totals"]["costEstimated"], true);
+        assert_eq!(stats["totals"]["costComplete"], false);
+
+        let zero_priced_model = json!({
+            "steps":1,
+            "tokens":tokens,
+            "cost":0,
+            "models":[model("gpt-6.1-sol",json!(0))]
+        });
+        let stats = normalize_statistics_with_pricing(zero_priced_model, 7, 1, 2, &price).unwrap();
+        assert!((stats["models"][0]["costUsd"].as_f64().unwrap() - 0.0000745).abs() < 1e-12);
+        assert_eq!(stats["models"][0]["costEstimated"], true);
+    }
+
     #[test]
     fn go_has_real_monthly_period_and_exact_resets() {
         let input = json!({"usage":{"rolling":{"percent":30,"resetsAt":"2026-11-27T01:00:00Z"},"weekly":{"percent":100,"resetsAt":"2026-11-30T00:00:00Z"},"monthly":{"percent":50,"resetsAt":"2026-12-01T00:00:00Z"}}});

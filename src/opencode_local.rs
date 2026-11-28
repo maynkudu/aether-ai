@@ -129,6 +129,7 @@ struct ModelSample {
     steps: u64,
     cost_usd: Option<f64>,
     cost_complete: bool,
+    cost_estimated: bool,
 }
 
 // Materialize only the small usage projection. Repeated JSON reads then avoid
@@ -171,16 +172,31 @@ SELECT bucket, provider, model,
          + json_extract(data, '$[1].cache.read')
          + json_extract(data, '$[1].cache.write') ELSE 0 END),
        SUM(CASE WHEN valid_tokens THEN 1 ELSE 0 END),
-       SUM(CASE WHEN valid_tokens THEN COALESCE(cost, 0) ELSE 0 END),
+       SUM(CASE WHEN valid_tokens AND cost > 0 THEN cost ELSE 0 END),
        SUM(CASE WHEN valid_tokens AND cost IS NOT NULL THEN 1 ELSE 0 END),
-       COUNT(*) - SUM(CASE WHEN valid_tokens THEN 1 ELSE 0 END)
+       COUNT(*) - SUM(CASE WHEN valid_tokens THEN 1 ELSE 0 END),
+       SUM(CASE WHEN valid_tokens AND (cost IS NULL OR cost = 0) THEN json_extract(data, '$[1].input') ELSE 0 END),
+       SUM(CASE WHEN valid_tokens AND (cost IS NULL OR cost = 0) THEN json_extract(data, '$[1].cache.read') ELSE 0 END),
+       SUM(CASE WHEN valid_tokens AND (cost IS NULL OR cost = 0) THEN json_extract(data, '$[1].cache.write') ELSE 0 END),
+       SUM(CASE WHEN valid_tokens AND (cost IS NULL OR cost = 0) THEN json_extract(data, '$[1].output') + json_extract(data, '$[1].reasoning') ELSE 0 END),
+       SUM(CASE WHEN valid_tokens AND cost > 0 THEN 1 ELSE 0 END)
 FROM typed
 GROUP BY bucket, provider, model
 ORDER BY bucket, provider, model
 LIMIT ?5
 ";
 
+#[cfg(test)]
 fn read_model_usage(db: &Connection, days: u64, now: u64) -> rusqlite::Result<Value> {
+    read_model_usage_with_pricing(db, days, now, &super::pricing::PricingCatalog::default())
+}
+
+fn read_model_usage_with_pricing(
+    db: &Connection,
+    days: u64,
+    now: u64,
+    pricing: &super::pricing::PricingCatalog,
+) -> rusqlite::Result<Value> {
     let from = now.saturating_sub(days.clamp(1, 90) * 86400);
     let step = if days <= 1 { 3600_i64 } else { 86400_i64 };
     let step_ms = step * 1000;
@@ -224,19 +240,49 @@ fn read_model_usage(db: &Connection, days: u64, now: u64) -> rusqlite::Result<Va
         }
         let time = u64::try_from(row.get::<_, i64>(0)?.max(0)).unwrap_or(0);
         let tokens = u64::try_from(row.get::<_, i64>(3)?.max(0)).unwrap_or(0);
-        let priced_steps = u64::try_from(row.get::<_, i64>(6)?.max(0)).unwrap_or(0);
+        let reported_steps = u64::try_from(row.get::<_, i64>(6)?.max(0)).unwrap_or(0);
         let cost = row
             .get::<_, f64>(5)
             .ok()
             .filter(|n| n.is_finite() && *n >= 0.0);
+        let positive_steps = u64::try_from(row.get::<_, i64>(12)?.max(0)).unwrap_or(0);
+        let estimated_cost = if positive_steps < steps {
+            let input = row.get::<_, i64>(8)?.max(0) as u64;
+            let cached = row.get::<_, i64>(9)?.max(0) as u64;
+            input.checked_add(cached).and_then(|input| {
+                pricing.estimate_detailed(
+                    &provider,
+                    &model,
+                    input,
+                    cached,
+                    u64::try_from(row.get::<_, i64>(10).ok()?).ok()?,
+                    u64::try_from(row.get::<_, i64>(11).ok()?).ok()?,
+                )
+            })
+        } else {
+            None
+        };
+        let recorded_positive_cost = (positive_steps > 0).then_some(cost.unwrap_or(0.0));
+        let recorded_zero_cost = (positive_steps == 0 && reported_steps > 0).then_some(0.0);
+        let (recorded_zero_or_estimate, estimated_recorded_zero) =
+            super::pricing::prefer_catalogue_estimate(recorded_zero_cost, estimated_cost);
+        let cost = if let Some(recorded) = recorded_positive_cost {
+            Some(recorded + estimated_cost.unwrap_or(0.0))
+        } else {
+            recorded_zero_or_estimate
+        };
+        let estimate_used = estimated_recorded_zero || estimated_cost.is_some();
         buckets.push(ModelSample {
             time,
             provider,
             model,
             total_tokens: tokens,
             steps,
-            cost_usd: cost.filter(|_| priced_steps > 0),
-            cost_complete: priced_steps == steps && cost.is_some(),
+            cost_usd: cost,
+            cost_complete: skipped == 0
+                && (reported_steps == steps || estimated_cost.is_some())
+                && cost.is_some(),
+            cost_estimated: estimate_used,
         });
     }
     Ok(
@@ -246,12 +292,19 @@ fn read_model_usage(db: &Connection, days: u64, now: u64) -> rusqlite::Result<Va
 }
 
 /// Read model timelines only for analytics, independently of quota polling.
-pub(crate) async fn model_usage(days: u64, now: u64) -> Value {
-    tokio::task::spawn_blocking(move || read_model_usage(&open(database_path())?, days, now))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_else(|| json!({"status":"unavailable","samples":[]}))
+pub(crate) async fn model_usage(
+    days: u64,
+    now: u64,
+    pricing: &super::pricing::PricingCatalog,
+) -> Value {
+    let pricing = pricing.clone();
+    tokio::task::spawn_blocking(move || {
+        read_model_usage_with_pricing(&open(database_path())?, days, now, &pricing)
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or_else(|| json!({"status":"unavailable","samples":[]}))
 }
 
 #[cfg(test)]
@@ -320,6 +373,32 @@ mod tests {
         assert!(!path.exists());
         assert!(open(path.clone()).is_err());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn mixed_bucket_prices_only_requests_without_recorded_cost() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE session_message(type TEXT, data TEXT, time_created INTEGER)",
+        )
+        .unwrap();
+        let now = 10 * 86400;
+        for cost in [json!(0), Value::Null] {
+            let data = json!({"model":{"providerID":"openai","id":"gpt-6.1-sol"},"tokens":{"input":10,"output":3,"reasoning":2,"cache":{"read":5,"write":2}},"cost":cost});
+            db.execute(
+                "INSERT INTO session_message VALUES ('assistant',?1,?2)",
+                (data.to_string(), (now - 3600) * 1000),
+            )
+            .unwrap();
+        }
+        let value =
+            read_model_usage_with_pricing(&db, 7, now as u64, &super::super::pricing::fixture())
+                .unwrap();
+        let sample = &value["samples"][0];
+        assert_eq!(sample["steps"], 2);
+        assert!((sample["costUsd"].as_f64().unwrap() - 0.000149).abs() < 1e-12);
+        assert_eq!(sample["costComplete"], true);
+        assert_eq!(sample["costEstimated"], true);
     }
 
     #[test]
