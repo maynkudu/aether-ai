@@ -143,9 +143,10 @@ Timer { interval:10; running:true; repeat:true; onTriggered: {
         process = qml_block(SOURCE, 'Process {\n        id: analyticsReader')
         process = process.replace('[Quickshell.env("HOME") + "/.local/bin/aether", "analytics", requestedPeriod]',
                                   '[' + ','.join(json.dumps(v) for v in [sys.executable, '-c', backend]) + ',requestedPeriod]')
-        refresh = qml_block(SOURCE, 'function refreshAnalytics(')
+        refresh = '\n'.join(qml_block(SOURCE, 'function '+name+'(') for name in ['refreshAnalytics','applyAnalytics'])
         result = run_qml('''
 property string analyticsPeriod:"7"
+property var analyticsCache:({})
 property var analyticsSamples:[]
 property var openCodeAnalytics:({})
 property var clientUsage:[]
@@ -181,6 +182,177 @@ Timer {
         self.assertTrue(result['kept'])
         self.assertTrue(result['errorStopped'])
         self.assertEqual(result['finalSamples'], 1)
+
+    def test_settings_pages_fade_out_before_swapping_and_accept_rapid_navigation(self):
+        blocks = '\n'.join(qml_block(SOURCE, marker) for marker in [
+            'function commitSettingsPage(', 'function settleSettingsPage(',
+            'onSettingsTabChanged:', 'SequentialAnimation {\n        id: pageChange',
+            'Connections { target: prefs; function onMotionStyleChanged()'])
+        result = run_qml('''
+property string settingsTab:"Overview"
+property string displayedSettingsTab:"Overview"
+property real pageSwapOpacity:1
+property real pageSwapOffset:0
+property bool settingsOpen:true
+property real settingsContentReveal:1
+property int ticks:0
+property int phase:0
+property var readings:({exit:false,entrance:false})
+QtObject {id:prefs;property string motionStyle:"smooth"}
+QtObject {id:pageScroll;property real contentY:0;property real originY:0;function cancelFlick(){}}
+QtObject {id:pageSpring;function jump(value){}}
+QtObject {id:pageDataClock;function jump(value){}}
+function motionDuration(factor){return prefs.motionStyle==="reduced" ? 0 : Math.round(240*factor)}
+'''+blocks+'''
+Timer {interval:10;running:true;repeat:true;onTriggered:{
+    root.ticks++
+    if(root.phase===0) {root.settingsTab="Analytics";root.phase=1}
+    else if(root.phase===1) {
+        if(root.displayedSettingsTab==="Overview" && root.pageSwapOpacity>0 && root.pageSwapOpacity<1) root.readings.exit=true
+        if(root.displayedSettingsTab==="Analytics" && root.pageSwapOpacity>0 && root.pageSwapOpacity<1) {
+            root.readings.entrance=true
+            root.settingsTab="Appearance";root.settingsTab="Providers";root.phase=2
+        }
+    } else if(root.phase===2 && root.displayedSettingsTab==="Providers") {
+        prefs.motionStyle="reduced";root.settingsTab="Behaviour"
+        root.readings.latest=root.displayedSettingsTab==="Behaviour"
+        root.readings.reduced=root.pageSwapOpacity===1 && root.pageSwapOffset===0
+        console.log("SHELL_CHECK "+JSON.stringify(root.readings));Qt.quit()
+    }
+    if(root.ticks>150) throw new Error("Page change did not settle")
+}}
+''')
+        for name in ['exit','entrance','latest','reduced']:
+            self.assertTrue(result[name], name)
+
+    def test_model_colors_inherit_the_client_color_and_codex_changes_with_contrast(self):
+        functions = '\n'.join(qml_block(SOURCE, 'function '+name+'(') for name in ['providerColor','analyticsModelColor'])
+        result = run_qml('''
+property bool lightTheme:false
+property color muted:"gray"
+property color weeklyColor:"gray"
+property var analyticsAllModels:[{client:"Codex",providerID:"openai",modelID:"one"},{client:"Codex",providerID:"openai",modelID:"two"},{client:"Claude Code",providerID:"anthropic",modelID:"one"}]
+function logo(name){return name==="Claude Code" ? "claude" : name.toLowerCase()}
+'''+functions+'''
+Timer {interval:1;running:true;onTriggered:{
+    let one=root.analyticsModelColor(JSON.stringify(["Codex","openai","one"]),"Codex")
+    let two=root.analyticsModelColor(JSON.stringify(["Codex","openai","two"]),"Codex")
+    let claude=root.analyticsModelColor(JSON.stringify(["Claude Code","anthropic","one"]),"Claude Code")
+    let readings={dark:root.providerColor("Codex"),gray:one.r===one.g && one.g===one.b,distinct:one!==two,claudeHue:claude.hslHue,baseHue:Qt.darker(root.providerColor("Claude Code"),1).hslHue}
+    root.lightTheme=true;readings.light=root.providerColor("Codex")
+    console.log("SHELL_CHECK "+JSON.stringify(readings));Qt.quit()
+}}
+''')
+        self.assertEqual(result['dark'], '#ffffff')
+        self.assertEqual(result['light'], '#111111')
+        self.assertTrue(result['gray'])
+        self.assertTrue(result['distinct'])
+        self.assertAlmostEqual(result['claudeHue'], result['baseHue'], places=4)
+
+    def test_period_cache_rejects_late_results_and_refreshes_without_blanking(self):
+        backend = 'import json,sys,time;time.sleep(.12);print(json.dumps({"samples":[{"id":sys.argv[1]}]}))'
+        process = qml_block(SOURCE, 'Process {\n        id: analyticsReader')
+        process = process.replace('[Quickshell.env("HOME") + "/.local/bin/aether", "analytics", requestedPeriod]',
+                                  '[' + ','.join(json.dumps(v) for v in [sys.executable, '-c', backend]) + ',requestedPeriod]')
+        functions = '\n'.join(qml_block(SOURCE, 'function '+name+'(') for name in ['refreshAnalytics','applyAnalytics'])
+        period = qml_block(SOURCE, 'onAnalyticsPeriodChanged:')
+        result = run_qml('''
+property string analyticsPeriod:"7"
+property var analyticsCache:({})
+property var analyticsSamples:[]
+property var openCodeAnalytics:({})
+property var clientUsage:[]
+property bool usageReady:false
+property double analyticsUpdatedAt:0
+property string analyticsError:""
+property int phase:0
+property int ticks:0
+property double previousUpdate:0
+property var readings:({noLateResult:true,keptWhileRefreshing:true})
+''' + process + functions + period + '''
+Component.onCompleted: root.refreshAnalytics()
+Timer {interval:10;running:true;repeat:true;onTriggered:{
+    root.ticks++
+    if(root.phase===0 && analyticsReader.running) {root.phase=1;root.analyticsPeriod="30"}
+    else if(root.phase===1) {
+        if(root.analyticsSamples.some(row=>row.id!=="30")) root.readings.noLateResult=false
+        if(root.usageReady && !analyticsReader.running) {
+            root.readings.cachedBoth=!!root.analyticsCache["7"] && !!root.analyticsCache["30"]
+            root.analyticsPeriod="7"
+            root.readings.immediate=root.usageReady && root.analyticsSamples[0].id==="7" && !analyticsReader.running
+            root.previousUpdate=root.analyticsUpdatedAt;root.phase=2;root.refreshAnalytics(true)
+            root.readings.forced=analyticsReader.running
+        }
+    } else if(root.phase===2) {
+        root.readings.keptWhileRefreshing=root.readings.keptWhileRefreshing && root.usageReady && root.analyticsSamples[0].id==="7"
+        if(!analyticsReader.running) {
+            root.readings.updated=root.analyticsUpdatedAt>root.previousUpdate
+            console.log("SHELL_CHECK "+JSON.stringify(root.readings));Qt.quit()
+        }
+    }
+    if(root.ticks>400) throw new Error("Read did not settle")
+}}
+''')
+        for name in ['noLateResult','cachedBoth','immediate','forced','keptWhileRefreshing','updated']:
+            self.assertTrue(result[name], name)
+
+    def test_provider_and_model_charts_keep_known_costs_and_filter_usage(self):
+        functions = '\n'.join(qml_block(SOURCE, marker) if '{' in SOURCE[SOURCE.index(marker):].splitlines()[0] or marker.startswith('function') else SOURCE[SOURCE.index(marker):].splitlines()[0] for marker in [
+            'function usageSum(', 'function analyticsSeries(', 'function analyticsCostText(',
+            'property var analyticsModelPlot:', 'property var analyticsPlot:', 'property var analyticsVendors:',
+            'property var analyticsAllModels:', 'property var analyticsModels:',
+            'property var analyticsComposition:'])
+        result = run_qml('''
+property string analyticsPeriod:"7"
+property string analyticsMetric:"tokens"
+property string analyticsClient:"all"
+property string analyticsVendor:"all"
+property var analyticsAllSamples:[]
+property var analyticsScopedSamples:analyticsAllSamples.filter(row=>(analyticsClient==="all" || row.client===analyticsClient) && (analyticsVendor==="all" || row.providerID===analyticsVendor))
+property double analyticsUpdatedAt:Date.now()
+property var hiddenProviders:[]
+property var openCodeAnalytics:({})
+property var openCodeModels:[]
+property var analyticsUsageTotals:({inputTokens:100,outputTokens:10,cachedInputTokens:30,cacheWriteInputTokens:20,totalTokens:115})
+property color muted:"gray"
+function providerColor(name) {return name==="Codex" ? "red" : "blue"}
+function analyticsModelColor(id) {return "green"}
+function costText(value) {return "$"+value.toFixed(2)}
+''' + functions + '''
+Timer {interval:1;running:true;onTriggered:{
+    let time=Math.floor(Date.now()/1000/86400)*86400
+    let samples=[]
+    for(let i=1;i<=7;i++) samples.push({time:time,client:i===7 ? "Pi" : "Codex",providerID:i===7 ? "custom" : "openai",modelID:"model-"+i,totalTokens:i,steps:1,costUsd:i===1 ? null : i,costComplete:i!==1})
+    root.analyticsAllSamples=samples
+    let stack=root.analyticsModelPlot
+    let sum=series=>series.reduce((sum,item)=>sum+item.points.reduce((sum,point)=>sum+point.value,0),0)
+    let readings={series:stack.length,total:sum(stack),other:sum(stack.filter(series=>series.id==="other")),clients:root.analyticsPlot.length,colors:root.analyticsPlot[0].color!==root.analyticsPlot[1].color,composition:root.analyticsComposition.reduce((sum,part)=>sum+part.value,0)}
+    root.analyticsMetric="cost"
+    readings.knownCost=sum(root.analyticsModelPlot)
+    readings.unknown=root.analyticsCostText(null,false)
+    readings.free=root.analyticsCostText(0,true)
+    root.analyticsClient="Pi"
+    readings.piCost=sum(root.analyticsPlot)
+    readings.piModels=root.analyticsModels.map(model=>model.modelID)
+    root.analyticsClient="Codex";root.analyticsVendor="custom"
+    readings.filtered=sum(root.analyticsPlot)
+    readings.filteredModels=root.analyticsModels.length
+    console.log("SHELL_CHECK "+JSON.stringify(readings));Qt.quit()
+}}
+''')
+        self.assertEqual(result['series'], 6)
+        self.assertEqual(result['total'], 28)
+        self.assertEqual(result['other'], 3)
+        self.assertEqual(result['clients'], 2)
+        self.assertTrue(result['colors'])
+        self.assertEqual(result['composition'], 115)
+        self.assertEqual(result['knownCost'], 27)
+        self.assertEqual(result['unknown'], '-')
+        self.assertEqual(result['free'], '$0.00')
+        self.assertEqual(result['piCost'], 7)
+        self.assertEqual(result['piModels'], ['model-7'])
+        self.assertEqual(result['filtered'], 0)
+        self.assertEqual(result['filteredModels'], 0)
 
 
 if __name__ == '__main__':

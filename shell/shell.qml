@@ -21,9 +21,9 @@ ShellRoot {
     property string loadingMessage: cacheLoading && !cacheReady ? "Reading cached limits…" : analyticsLoading ? "Reading local usage…" : cacheLoading ? "Refreshing cached limits…" : analyticsError || (analyticsUpdatedAt ? "Local usage updated " + Qt.formatTime(new Date(analyticsUpdatedAt),"HH:mm") : "Waiting for local usage")
     property double analyticsUpdatedAt: 0
     function usageSum(rows) {
-        let total={inputTokens:0,outputTokens:0,cachedInputTokens:0,totalTokens:0,steps:0,costUsd:null,costComplete:true,tokensComplete:true}
+        let total={inputTokens:0,outputTokens:0,cachedInputTokens:0,cacheWriteInputTokens:0,totalTokens:0,steps:0,costUsd:null,costComplete:true,tokensComplete:true}
         for(let row of rows) {
-            for(let key of ["inputTokens","outputTokens","cachedInputTokens","totalTokens","steps"]) total[key]+=Number(row[key] || 0)
+            for(let key of ["inputTokens","outputTokens","cachedInputTokens","cacheWriteInputTokens","totalTokens","steps"]) total[key]+=Number(row[key] || 0)
             if(typeof row.costUsd === "number") total.costUsd=Number(total.costUsd || 0)+row.costUsd
             else total.costComplete=false
             if(row.costComplete === false) total.costComplete=false
@@ -32,7 +32,7 @@ ShellRoot {
         return total
     }
     function codexUsage(rows) {
-        return usageSum(rows.map(r => ({inputTokens:r.inputTokens,outputTokens:r.outputTokens,cachedInputTokens:r.cachedInputTokens,totalTokens:r.totalTokens,steps:r.requestCount,costUsd:r.estimatedCostUsd})))
+        return usageSum(rows.map(r => ({inputTokens:r.inputTokens,outputTokens:r.outputTokens,cachedInputTokens:r.cachedInputTokens,totalTokens:r.totalTokens,steps:r.requestCount,costUsd:r.knownCostUsd === undefined ? r.estimatedCostUsd : r.knownCostUsd,costComplete:r.costComplete})))
     }
     function accountUsage(account) {
         let client=root.logo(account.provider)
@@ -234,6 +234,37 @@ ShellRoot {
     }
     property string version: "0.2.0"
     property string settingsTab: "Overview"
+    property string displayedSettingsTab: "Overview"
+    property real pageSwapOpacity: 1
+    property real pageSwapOffset: 0
+    function commitSettingsPage() {
+        displayedSettingsTab = settingsTab
+        pageSpring.jump(0); pageDataClock.jump(0)
+        pageScroll.cancelFlick(); pageScroll.contentY = pageScroll.originY
+        Qt.callLater(function() { pageScroll.contentY = pageScroll.originY })
+    }
+    function settleSettingsPage() {
+        pageChange.stop()
+        if (displayedSettingsTab !== settingsTab) commitSettingsPage()
+        pageSwapOpacity = 1; pageSwapOffset = 0
+    }
+    onSettingsTabChanged: {
+        if (!settingsOpen || settingsContentReveal < 0.01 || prefs.motionStyle === "reduced") settleSettingsPage()
+        else { pageChange.stop(); pageChange.start() }
+    }
+    SequentialAnimation {
+        id: pageChange
+        ParallelAnimation {
+            NumberAnimation { target: root; property: "pageSwapOpacity"; to: 0; duration: root.motionDuration(0.4); easing.type: Easing.InCubic }
+            NumberAnimation { target: root; property: "pageSwapOffset"; to: -6; duration: root.motionDuration(0.4); easing.type: Easing.InCubic }
+        }
+        ScriptAction { script: { root.commitSettingsPage(); root.pageSwapOffset = 6 } }
+        ParallelAnimation {
+            NumberAnimation { target: root; property: "pageSwapOpacity"; to: 1; duration: root.motionDuration(0.7); easing.type: Easing.OutCubic }
+            NumberAnimation { target: root; property: "pageSwapOffset"; to: 0; duration: root.motionDuration(0.7); easing.type: Easing.OutCubic }
+        }
+    }
+    Connections { target: prefs; function onMotionStyleChanged() { if (prefs.motionStyle === "reduced") root.settleSettingsPage() } }
     property var settingsPages: ["Overview","Appearance","Providers","Analytics","Behaviour","Shortcuts","Updates","About"]
     property var shortcutActions: [
         {id:"toggle",label:"Toggle dashboard",note:"Open or close the quota drawer",mods:"SUPER",key:"U"},
@@ -289,13 +320,9 @@ ShellRoot {
     function selectPage(name) {
         if (!settingsPages.includes(name)) return
         if (activeDropdown) activeDropdown.close()
-        if (settingsTab !== name) { pageSpring.jump(0); pageDataClock.jump(0) }
+        if (settingsTab === name) { pageScroll.cancelFlick(); pageScroll.contentY = pageScroll.originY }
         settingsTab = name
         if (name === "Updates") runUpdater("status")
-        pageScroll.cancelFlick()
-        pageScroll.contentY = pageScroll.originY
-        // Reset again after the new page layout has had a chance to settle.
-        Qt.callLater(function() { if (root.settingsTab === name) pageScroll.contentY = pageScroll.originY })
         if (name === "Analytics") refreshAnalytics()
     }
     function openSettings(name) {
@@ -305,7 +332,7 @@ ShellRoot {
     }
     function refreshView() {
         if (!reader.running) reader.running = true
-        refreshAnalytics()
+        refreshAnalytics(true)
     }
     function dismissAll() { if (activeDropdown) activeDropdown.close(); settingsOpen = false; hide() }
     property var updateInfo: ({message:"No update check yet", installed:"", candidate:""})
@@ -337,10 +364,18 @@ ShellRoot {
     }
     property string analyticsPeriod: "7"
     property string analyticsMetric: "tokens"
+    property string analyticsClient: "all"
+    property string analyticsVendor: "all"
+    property var analyticsCache: ({})
+    function applyAnalytics(data, updated) {
+        analyticsSamples = data.samples || []
+        openCodeAnalytics = data.openCode || ({status:"not_detected"})
+        clientUsage = data.clients || []
+        usageReady = true; analyticsError = ""; analyticsUpdatedAt = updated
+    }
     property var analyticsSamples: []
     property var openCodeAnalytics: ({status:"not_detected"})
     property var openCodeModels: (openCodeAnalytics.models || []).slice().sort((a,b) => b.totalTokens-a.totalTokens)
-    property string analyticsStatus: "No local token usage found"
     Process {
         id: analyticsReader
         property string requestedPeriod: "7"
@@ -350,33 +385,25 @@ ShellRoot {
             else if (code !== 0) { root.usageReady = true; root.analyticsError = "Could not update local usage. Refresh to retry." }
         }
         stdout: StdioCollector { onStreamFinished: {
-            if (analyticsReader.requestedPeriod !== root.analyticsPeriod) return
             try {
-                let data = JSON.parse(text)
-                root.analyticsSamples = data.samples || []
-                root.openCodeAnalytics = data.openCode || ({status:"not_detected"}); root.clientUsage=data.clients || []
-                root.usageReady = true; root.analyticsError = ""; root.analyticsUpdatedAt = Date.now()
-                root.analyticsStatus = root.analyticsSamples.length ? "Local Codex session logs" : "No local token usage found for this period"
-            } catch(e) { root.usageReady = true; root.analyticsError = "Could not read local usage. Refresh to retry."; root.analyticsStatus = root.analyticsError }
+                let data = JSON.parse(text), updated = Date.now()
+                let cache = Object.assign({},root.analyticsCache)
+                cache[analyticsReader.requestedPeriod] = {data:data,updated:updated}
+                root.analyticsCache = cache
+                if (analyticsReader.requestedPeriod === root.analyticsPeriod) root.applyAnalytics(data,updated)
+            } catch(e) {
+                if (analyticsReader.requestedPeriod === root.analyticsPeriod) { root.usageReady = true; root.analyticsError = "Could not read local usage. Refresh to retry." }
+            }
         } }
     }
-    function refreshAnalytics() { if (!analyticsReader.running) { analyticsError = ""; analyticsReader.requestedPeriod = analyticsPeriod; analyticsReader.running = true } }
+    function refreshAnalytics(force) {
+        if (analyticsReader.running) return
+        let cached = analyticsCache[analyticsPeriod]
+        if (!force && cached && Date.now()-cached.updated < 30000) return
+        analyticsError = ""; analyticsReader.requestedPeriod = analyticsPeriod; analyticsReader.running = true
+    }
     property var analyticsRows: {
         return analyticsSamples.filter(a => !hiddenProviders.includes(logo(a.provider)) && !hiddenAccounts.includes(String(a.id)))
-    }
-    property var analyticsTotals: {
-        let result = {input:0,cached:0,output:0,reasoning:0,total:0,requests:0,cost:0,costComplete:true}
-        for (let sample of analyticsRows) {
-            result.input += Number(sample.inputTokens || 0)
-            result.cached += Number(sample.cachedInputTokens || 0)
-            result.output += Number(sample.outputTokens || 0)
-            result.reasoning += Number(sample.reasoningTokens || 0)
-            result.total += Number(sample.totalTokens || 0)
-            result.requests += Number(sample.requestCount || 0)
-            if (typeof sample.estimatedCostUsd === "number") result.cost += sample.estimatedCostUsd
-            else result.costComplete = false
-        }
-        return result
     }
     property var analyticsAccounts: {
         let grouped = {}
@@ -389,11 +416,10 @@ ShellRoot {
         }
         return Object.values(grouped).sort((a,b) => b.input + b.output - a.input - a.output)
     }
-    property var analyticsProviders: Array.from(new Set(analyticsRows.map(sample => String(sample.provider || "Other")))).sort()
     function providerColor(provider) {
         switch (logo(provider)) {
-        case "codex": return primary
-        case "claude": return "#ef9664"
+        case "codex": return lightTheme ? "#111111" : "#ffffff"
+        case "claude": return lightTheme ? "#ba633e" : "#ef9664"
         case "opencode": return "#70b4d8"
         case "grok": return "#9b91e5"
         case "pi": return "#57b896"
@@ -402,25 +428,122 @@ ShellRoot {
         default: return weeklyColor
         }
     }
-    property var analyticsPlot: {
-        if (analyticsMetric === "cost" && !analyticsTotals.costComplete) return []
+    // Normalize timelines once so the chart and model table share the same scope.
+    property var analyticsAllSamples: {
+        let samples = analyticsRows.map(row => Object.assign({},row,{client:"Codex",steps:row.requestCount,costUsd:row.knownCostUsd === undefined ? row.estimatedCostUsd : row.knownCostUsd}))
+        if (!hiddenProviders.includes("opencode") && (openCodeAnalytics.timeline || {}).status === "ok")
+            samples = samples.concat((openCodeAnalytics.timeline.samples || []).map(row => Object.assign({},row,{client:"OpenCode"})))
+        for (let client of clientUsage) {
+            if (client.status !== "ok" || hiddenProviders.includes(logo(client.provider))) continue
+            samples = samples.concat((client.samples || []).filter(row => !hiddenAccounts.includes(String(row.id))).map(row => Object.assign({},row,{client:client.provider})))
+        }
+        return samples
+    }
+    property var analyticsVendors: Array.from(new Set(analyticsAllSamples.filter(row => analyticsClient !== "all" && row.client === analyticsClient).map(row => row.providerID))).sort()
+    property var analyticsScopedSamples: analyticsAllSamples.filter(row => (analyticsClient === "all" || row.client === analyticsClient) && (analyticsVendor === "all" || row.providerID === analyticsVendor))
+    function analyticsSeries(byModel) {
         let interval = analyticsPeriod === "1" ? 3600 : 86400
-        let now = Math.floor(Date.now()/1000)
+        let now = Math.floor((analyticsUpdatedAt || Date.now())/1000)
         let start = Math.floor((now-Number(analyticsPeriod)*86400)/interval)*interval
         let end = Math.floor(now/interval)*interval
-        return analyticsProviders.map(provider => {
-            let values = ({})
-            for (let sample of analyticsRows) {
-                if (String(sample.provider || "Other") !== provider) continue
-                let time = Math.floor(Number(sample.time)/interval)*interval
-                let value = analyticsMetric === "cost" ? sample.estimatedCostUsd : sample.totalTokens
-                if (analyticsMetric === "cost" && typeof value !== "number") continue
-                values[time] = (values[time] || 0) + Number(value || 0)
+        let groups = ({})
+        for (let sample of analyticsScopedSamples) {
+            let modelName = sample.modelID || "Unknown model"
+            let key = byModel ? JSON.stringify([sample.client,sample.providerID,modelName]) : analyticsClient === "all" ? sample.client : sample.providerID
+            if (!groups[key]) groups[key] = {id:key,name:byModel ? (analyticsClient === "all" ? sample.client+" · " : "")+sample.providerID+"/"+modelName : key,provider:sample.client,total:0,values:({}),color:byModel ? analyticsModelColor(key,sample.client) : analyticsClient === "all" || analyticsVendors.length <= 1 ? providerColor(sample.client) : analyticsModelColor(key,sample.client)}
+            let value = analyticsMetric === "cost" ? sample.costUsd : sample.totalTokens
+            if (typeof value !== "number" || !isFinite(value)) continue
+            let time = Math.floor(Number(sample.time)/interval)*interval
+            groups[key].values[time] = (groups[key].values[time] || 0)+value
+            groups[key].total += value
+        }
+        let ranked = Object.values(groups).filter(group => Object.keys(group.values).length).sort((a,b) => b.total-a.total || a.name.localeCompare(b.name))
+        if (byModel && ranked.length > 6) {
+            let other = {id:"other",name:"Other",color:muted,total:0,values:({})}
+            for (let group of ranked.slice(5)) for (let [time,value] of Object.entries(group.values)) {
+                other.values[time] = (other.values[time] || 0)+value; other.total += value
             }
+            ranked = ranked.slice(0,5).concat([other])
+        }
+        return ranked.map(group => {
             let points = []
-            for (let time=start;time<=end;time+=interval) points.push({time:time,value:values[time] || 0})
-            return {provider:provider,points:points}
+            for (let time=start;time<=end;time+=interval) points.push({time:time,value:group.values[time] || 0})
+            return {id:group.id,name:group.name,provider:group.provider,color:group.color,points:points}
         })
+    }
+    property var analyticsPlot: analyticsSeries(false)
+    property var analyticsUsageClients: {
+        let clients=[]
+        if (analyticsRows.length) clients.push({provider:"Codex",totals:codexUsage(analyticsRows)})
+        if (openCodeAnalytics.status === "ok" && !hiddenProviders.includes("opencode")) clients.push({provider:"OpenCode",totals:openCodeAnalytics.totals})
+        for (let client of clientUsage) {
+            if (client.status !== "ok" || client.provider === "OpenCode" || hiddenProviders.includes(logo(client.provider))) continue
+            let profiles=(client.accounts || []).filter(account => !hiddenAccounts.includes(String(account.id)))
+            if ((client.accounts || []).length && !profiles.length) continue
+            clients.push(Object.assign({},client,{totals:profiles.length ? usageSum(profiles.map(profile => profile.totals)) : client.totals}))
+        }
+        return clients.sort((a,b) => Number(b.totals.totalTokens || 0)-Number(a.totals.totalTokens || 0))
+    }
+    property var analyticsAllModels: {
+        let grouped = ({})
+        for (let sample of analyticsAllSamples) {
+            if (sample.client === "OpenCode") continue
+            let key = JSON.stringify([sample.client,sample.providerID,sample.modelID])
+            if (!grouped[key]) grouped[key] = {client:sample.client,providerID:sample.providerID,modelID:sample.modelID || "Unknown model",rows:[]}
+            grouped[key].rows.push(sample)
+        }
+        let models = Object.values(grouped).map(group => Object.assign({client:group.client,providerID:group.providerID,modelID:group.modelID},usageSum(group.rows)))
+        if (!hiddenProviders.includes("opencode") && openCodeAnalytics.status === "ok")
+            models = models.concat(openCodeModels.map(model => Object.assign({client:"OpenCode"},model)))
+        return models.sort((a,b) => b.totalTokens-a.totalTokens)
+    }
+    property var analyticsModels: analyticsAllModels.filter(model => (analyticsClient === "all" || model.client === analyticsClient) && (analyticsVendor === "all" || model.providerID === analyticsVendor))
+    property var analyticsUsageTotals: analyticsVendor !== "all" ? usageSum(analyticsModels) : usageSum(analyticsUsageClients.filter(client => analyticsClient === "all" || client.provider === analyticsClient).map(client => client.totals))
+    property var analyticsComposition: {
+        let totals=analyticsUsageTotals
+        return [
+            {name:"Input",value:Math.max(0,totals.inputTokens-totals.cachedInputTokens-totals.cacheWriteInputTokens),color:providerColor("Codex")},
+            {name:"Cache read",value:totals.cachedInputTokens,color:providerColor("OpenCode")},
+            {name:"Cache write",value:totals.cacheWriteInputTokens,color:providerColor("Claude Code")},
+            {name:"Output",value:totals.outputTokens,color:providerColor("Pi")},
+            {name:"Unclassified",value:Math.max(0,totals.totalTokens-totals.inputTokens-totals.outputTokens),color:muted}
+        ].filter(part => part.value > 0)
+    }
+    property var analyticsModelPlot: analyticsSeries(true)
+    property var analyticsChartSeries: prefs.chartMode === "bars" && prefs.analyticsBarsView === "model" ? analyticsModelPlot : analyticsPlot
+    property int analyticsHoverIndex: -1
+    function analyticsModelColor(id, parent) {
+        if (id === "other") return muted
+        let siblings = analyticsAllModels.filter(model => model.client === parent).map(model => JSON.stringify([model.client,model.providerID,model.modelID])).sort()
+        let index = siblings.indexOf(id)
+        if (index < 0) {
+            index = 0
+            for (let i=0;i<id.length;i++) index = (index*31+id.charCodeAt(i))>>>0
+        }
+        let base = Qt.darker(providerColor(parent),1)
+        let shade = index%6
+        if (logo(parent) === "codex") {
+            let gray = (lightTheme ? [0.08,0.22,0.34,0.43,0.51,0.16] : [1,0.84,0.70,0.60,0.52,0.92])[shade]
+            return Qt.rgba(gray,gray,gray,1)
+        }
+        let lightness = (lightTheme ? [0.35,0.43,0.51,0.58,0.31,0.47] : [0.66,0.55,0.76,0.47,0.84,0.61])[shade]
+        return Qt.hsla(base.hslHue,base.hslSaturation,lightness,1)
+    }
+    function analyticsCostText(value, complete) {
+        if (!complete || typeof value !== "number" || !isFinite(value)) return "-"
+        return value === 0 ? "$0.00" : costText(value)
+    }
+    function analyticsTooltipText(index) {
+        let series=analyticsChartSeries
+        if (index < 0 || !series.length || !series[0].points[index]) return ""
+        let point=series[0].points[index]
+        let date=analyticsPeriod === "1" ? Qt.formatDateTime(new Date(point.time*1000),"ddd HH:mm") : Qt.formatDate(new Date(point.time*1000),"ddd, MMM d")
+        let rows=series.map(item => {
+            let value=item.points[index] ? Number(item.points[index].value || 0) : 0
+            let label=item.name || item.provider
+            return value > 0 ? label+"  "+(analyticsMetric === "cost" ? analyticsCostText(value,true) : countText(value)) : ""
+        }).filter(value => value.length)
+        return [date,...rows].join("\n")
     }
     function countText(value) {
         value = Number(value || 0)
@@ -435,10 +558,15 @@ ShellRoot {
         if (Number(value) < 0.01) return "<$0.01"
         return "$" + Number(value).toFixed(2)
     }
-    onAnalyticsPeriodChanged: { analyticsSamples = []; clientUsage = []; usageReady = false; openCodeAnalytics = ({status:"loading"}); refreshAnalytics(); if (settingsOpen && settingsTab === "Analytics") pageDataClock.jump(0) }
-    onAnalyticsMetricChanged: if (settingsOpen && settingsTab === "Analytics") pageDataClock.jump(0)
-    onSettingsOpenChanged: if (settingsOpen) { pageSpring.jump(0); pageDataClock.jump(0); if (!reader.running) reader.running = true; refreshAnalytics(); if (settingsTab === "Updates") runUpdater("status") } else if (activeDropdown) activeDropdown.close()
-    Timer { interval: 30000; repeat: true; running: root.settingsOpen || root.opened; onTriggered: { root.now = Date.now(); root.refreshAnalytics() } }
+    onAnalyticsPeriodChanged: {
+        let cached = analyticsCache[analyticsPeriod]
+        if (cached) applyAnalytics(cached.data,cached.updated)
+        else { analyticsSamples = []; clientUsage = []; usageReady = false; openCodeAnalytics = ({status:"loading"}); analyticsUpdatedAt = 0 }
+        refreshAnalytics()
+    }
+    onAnalyticsClientChanged: analyticsVendor = "all"
+    onSettingsOpenChanged: if (settingsOpen) { pageSpring.jump(0); pageDataClock.jump(0); if (!reader.running) reader.running = true; refreshAnalytics(); if (settingsTab === "Updates") runUpdater("status") } else { settleSettingsPage(); if (activeDropdown) activeDropdown.close() }
+    Timer { interval: 30000; repeat: true; running: root.settingsOpen || root.opened; onTriggered: { root.now = Date.now(); root.refreshAnalytics(true) } }
     HyprlandFocusGrab {
         id: menuGrab
         windows: [settingsPanel,drawer]
@@ -658,7 +786,7 @@ ShellRoot {
         return w && w.remaining !== null && w.remaining !== undefined && isFinite(Number(w.remaining)) ? Math.max(0, Math.min(100, Number(w.remaining))) : -1
     }
     property bool settingsOpen: false
-    Settings { id: prefs; location: "file:" + (Quickshell.env("XDG_CONFIG_HOME") || Quickshell.env("HOME") + "/.config") + "/quickshell/aether/preferences.ini"; category: "AetherUI"; property bool followTheme: true; property bool hoverEnabled: true; property bool fullscreenOverride: false; property int motionMs: 240; property int dataMotionMs: 450; property int dismissDelay: 350; property int drawerWidth: 390; property int layoutWidth: 360; property int cacheSeconds: 5; property string viewMode: "grid"; property string hotspot: "top-right"; property bool staggerEnabled: true; property string hiddenProviders: "[]"; property string hiddenAccounts: "[]"; property string chartMode: "line"; property int hotspotSize: 40; property int hotspotRevision: 0; property string fontChoice: "auto"; property int cardRadius: 24; property string colorScheme: "mono"; property bool edgeFades: true; property int fadeDepth: 28; property bool localShortcutsEnabled: true; property bool globalShortcutsEnabled: true; property string shortcutBindings: "{}"; property string bindSyntax: "conf"; property string motionStyle: "smooth"; property bool autoUpdate: false; property string updateChannel: "stable"; property int motionRevision: 0; property real trackpadSpeed: 1.6; property bool wispMotion: true; property bool hideUnavailableAccounts: false }
+    Settings { id: prefs; location: "file:" + (Quickshell.env("XDG_CONFIG_HOME") || Quickshell.env("HOME") + "/.config") + "/quickshell/aether/preferences.ini"; category: "AetherUI"; property bool followTheme: true; property bool hoverEnabled: true; property bool fullscreenOverride: false; property int motionMs: 240; property int dataMotionMs: 450; property int dismissDelay: 350; property int drawerWidth: 390; property int layoutWidth: 360; property int cacheSeconds: 5; property string viewMode: "grid"; property string hotspot: "top-right"; property bool staggerEnabled: true; property string hiddenProviders: "[]"; property string hiddenAccounts: "[]"; property string chartMode: "line"; property string analyticsBarsView: "daily"; property int hotspotSize: 40; property int hotspotRevision: 0; property string fontChoice: "auto"; property int cardRadius: 24; property string colorScheme: "mono"; property bool edgeFades: true; property int fadeDepth: 28; property bool localShortcutsEnabled: true; property bool globalShortcutsEnabled: true; property string shortcutBindings: "{}"; property string bindSyntax: "conf"; property string motionStyle: "smooth"; property bool autoUpdate: false; property string updateChannel: "stable"; property int motionRevision: 0; property real trackpadSpeed: 1.6; property bool wispMotion: true; property bool hideUnavailableAccounts: false }
     property bool hyprlandAvailable: Hyprland.eventSocketPath.length > 0
     property bool activeFullscreen: false
     property bool fullscreenKnown: false
@@ -1509,13 +1637,81 @@ ShellRoot {
         HoverHandler { id: compactHover }
         QuotaHint { parent: apiKeyCard; visible: root.opened && compactHover.hovered && apiKeyCard.modelData.authKind === "free"; text: root.compactHint(apiKeyCard.modelData); y: -height - 8; x: (parent.width-width)/2 }
     }
+    component AnalyticsValue: Item {
+        id: valueDisplay
+        property real amount: 0
+        property bool available: false
+        property bool loading: false
+        property bool money: false
+        property int order: 0
+        property string label: ""
+        property real phase: 0
+        implicitHeight: 42
+        Accessible.role: Accessible.StaticText
+        Accessible.name: label + " " + (loading ? "Loading" : available ? money ? root.analyticsCostText(amount,true) : root.countText(amount) : "-")
+        MotionValue { id: waveShape; targetValue: valueDisplay.loading ? 1 : 0; dataMotion: true; factor: 0.8 }
+        MotionValue { id: numberReveal; targetValue: !valueDisplay.loading && valueDisplay.available ? 1 : 0; dataMotion: true; factor: 0.8 }
+        MotionValue { id: amountMotion; targetValue: valueDisplay.available ? valueDisplay.amount : 0; dataMotion: true }
+        NumberAnimation on phase {
+            from: 0; to: Math.PI*2; duration: 1000; loops: Animation.Infinite
+            running: valueDisplay.loading && root.settingsOpen && root.displayedSettingsTab === "Analytics" && prefs.motionStyle !== "reduced"
+        }
+        Canvas {
+            id: valueWave
+            width: 54; height: parent.height
+            x: -8*numberReveal.value
+            opacity: 1-root.smooth(numberReveal.value/0.65)
+            visible: opacity > 0
+            property real phase: valueDisplay.phase
+            property real shape: waveShape.value
+            property color ink: root.foreground
+            property bool reduced: prefs.motionStyle === "reduced"
+            onPhaseChanged: requestPaint()
+            onShapeChanged: requestPaint()
+            onInkChanged: requestPaint()
+            onReducedChanged: requestPaint()
+            onPaint: {
+                let c=getContext("2d"); c.reset()
+                let length=14+34*shape
+                let amplitude=reduced ? 0 : 4.5*shape
+                c.strokeStyle=ink; c.lineWidth=2.5; c.lineCap="round"
+                c.beginPath()
+                for (let i=0;i<=48;i++) {
+                    let t=i/48
+                    let y=height*0.53+amplitude*Math.sin(t*Math.PI*4-phase)*Math.sin(t*Math.PI)
+                    if (i===0) c.moveTo(1,y)
+                    else c.lineTo(1+t*length,y)
+                }
+                c.stroke()
+            }
+        }
+        MText {
+            anchors.fill: parent
+            text: valueDisplay.money ? root.analyticsCostText(amountMotion.value*root.pageDataProgress(valueDisplay.order),true) : root.countText(Math.round(amountMotion.value*root.pageDataProgress(valueDisplay.order)))
+            opacity: root.smooth((numberReveal.value-0.35)/0.65)
+            visible: opacity > 0
+            transform: Translate { y: 8*(1-numberReveal.value) }
+            font.pixelSize: 31; font.weight: Font.DemiBold; font.letterSpacing: -0.7
+            verticalAlignment: Text.AlignVCenter; elide: Text.ElideRight
+            Accessible.ignored: true
+        }
+    }
     component Choice: Rectangle {
         id: choice
         property string label: ""
         property bool githubIcon: false
+        property bool keyboardAccessible: false
         property bool selected: false
         property bool elevated: githubIcon
         signal chosen()
+        activeFocusOnTab: keyboardAccessible
+        Accessible.role: Accessible.Button
+        Accessible.name: label
+        Accessible.checkable: keyboardAccessible
+        Accessible.checked: selected
+        Accessible.onPressAction: choice.chosen()
+        Keys.onReturnPressed: event => { if (keyboardAccessible) { choice.chosen(); event.accepted = true } }
+        Keys.onSpacePressed: event => { if (keyboardAccessible) { choice.chosen(); event.accepted = true } }
         implicitWidth: Math.max(64, choiceText.implicitWidth + 28 + (githubIcon ? 24 : 0))
         implicitHeight: 36
         radius: 18
@@ -1523,8 +1719,8 @@ ShellRoot {
         Rectangle {
             anchors.fill: parent; radius: choice.radius
             color: choice.selected ? root.primary : choiceMouse.pressed ? root.buttonColor : choiceMouse.containsMouse ? (choice.elevated ? root.buttonColor : root.track) : choice.elevated ? root.track : root.cardColor
-            border.width: choice.elevated && !choice.selected ? 1 : 0
-            border.color: choiceMouse.containsMouse ? root.primary : root.outline
+            border.width: choice.activeFocus ? 2 : choice.elevated && !choice.selected ? 1 : 0
+            border.color: choice.activeFocus || choiceMouse.containsMouse ? root.primary : root.outline
             Behavior on color { ColorAnimation { duration: root.controlDuration() } }
             Behavior on border.color { ColorAnimation { duration: root.controlDuration() } }
         }
@@ -1885,20 +2081,6 @@ ShellRoot {
         }
     }
 
-    component StatCard: Rectangle {
-        id: stat
-        property string label: ""
-        property string value: ""
-        Layout.fillWidth: true
-        implicitHeight: 100
-        radius: 20; color: root.cardColor
-        ColumnLayout {
-            anchors.fill: parent; anchors.margins: 16; spacing: 6
-            Description { text: stat.label }
-            MText { text: stat.value; font.pixelSize: 29; font.weight: Font.DemiBold; Layout.fillWidth: true; elide: Text.ElideRight }
-            Item { Layout.fillHeight: true }
-        }
-    }
     component LinkRow: Rectangle {
         id: link
         property string label: ""
@@ -2018,10 +2200,12 @@ ShellRoot {
                         Layout.fillWidth: true
                         Item {
                             id: pageHeading
-                            property bool usagePage: ["Overview","Providers","Analytics"].includes(root.settingsTab)
+                            opacity: root.pageSwapOpacity
+                            transform: Translate { x: root.pageSwapOffset }
+                            property bool usagePage: ["Overview","Providers","Analytics"].includes(root.displayedSettingsTab)
                             Layout.fillWidth: true; implicitHeight: headingLabel.implicitHeight + (usagePage ? 22 : 0)
                             MText {
-                                id: headingLabel; text: root.settingsTab; width: pageHeading.width
+                                id: headingLabel; text: root.displayedSettingsTab; width: pageHeading.width
                                 font.pixelSize: 31; font.weight: Font.DemiBold; font.letterSpacing: -1; elide: Text.ElideRight
                                 opacity: root.pageStage(0)
                                 transform: ItemGrowth { stage: root.pageStage(0) }
@@ -2032,6 +2216,8 @@ ShellRoot {
                     }
                     Item {
                         id: pageViewport
+                        opacity: root.pageSwapOpacity
+                        transform: Translate { x: root.pageSwapOffset }
                         Layout.fillWidth: true; Layout.fillHeight: true
                         Flickable {
                         id: pageScroll
@@ -2047,7 +2233,7 @@ ShellRoot {
                             width: pageScroll.width; spacing: 16
                             ColumnLayout {
                                 id: overviewPage
-                                visible: root.settingsTab === "Overview"; Layout.fillWidth: true; spacing: 16
+                                visible: root.displayedSettingsTab === "Overview"; Layout.fillWidth: true; spacing: 16
                                 RowLayout {
                                     opacity: root.pageStage(1); Layout.fillWidth: true; spacing: 14
                                     WispMark { Layout.preferredWidth: 64; Layout.preferredHeight: 72; ink: root.primary }
@@ -2111,7 +2297,7 @@ ShellRoot {
                             }
 
                             ColumnLayout {
-                                visible: root.settingsTab === "Appearance"; Layout.fillWidth: true; spacing: 14
+                                visible: root.displayedSettingsTab === "Appearance"; Layout.fillWidth: true; spacing: 14
                                 SectionTitle { opacity: root.pageStage(1); transform: ItemGrowth { stage: root.pageStage(1) }
                                     text: "Dashboard" }
                                 RowLayout { opacity: root.pageStage(2); transform: ItemGrowth { stage: root.pageStage(2) }
@@ -2199,7 +2385,7 @@ ShellRoot {
                                 RowLayout { opacity: root.pageStage(25); transform: ItemGrowth { stage: root.pageStage(25) } MText { text: "Data motion · " + prefs.dataMotionMs + " ms"; Layout.fillWidth: true } MSlider { from: 200; to: 2800; stepSize: 100; value: prefs.dataMotionMs; onMoved: prefs.dataMotionMs = Math.round(value) } }
                             }
                             ColumnLayout {
-                                visible: root.settingsTab === "Providers"; Layout.fillWidth: true; spacing: 12
+                                visible: root.displayedSettingsTab === "Providers"; Layout.fillWidth: true; spacing: 12
                                 Description { opacity: root.pageStage(1); transform: ItemGrowth { stage: root.pageStage(1) }
                                     text: "Choose which providers and accounts appear in aether. These switches control visibility only; they do not disable accounts in T3 or stop backend polling." }
                                 RowLayout {
@@ -2312,200 +2498,365 @@ ShellRoot {
                                 }
                             }
                             ColumnLayout {
-                                visible: root.settingsTab === "Analytics"; Layout.fillWidth: true; spacing: 14
-                                Description { opacity: root.pageStage(1); transform: ItemGrowth { stage: root.pageStage(1) }
-                                    text: "OpenCode usage is device-wide. Codex usage follows each local account. Costs can include model-price estimates." }
+                                id: analyticsContent
+                                visible: root.displayedSettingsTab === "Analytics"; Layout.fillWidth: true; spacing: 24
+                                opacity: root.pageStage(1)
+                                transform: Translate { y: 8 * (1-analyticsContent.opacity) }
                                 Flow {
-                                    Layout.fillWidth: true; spacing: 8
+                                    Layout.fillWidth: true; spacing: 6
                                     Repeater { model: [{v:"1",n:"24 hours"},{v:"7",n:"7 days"},{v:"30",n:"30 days"},{v:"90",n:"90 days"}]
-                                        delegate: Choice { required property var modelData; required property int index; opacity: root.pageStage(2+index); transform: ItemGrowth { stage: root.pageStage(2+index) } label: modelData.n; selected: root.analyticsPeriod === modelData.v; onChosen: root.analyticsPeriod = modelData.v }
+                                        delegate: Choice { required property var modelData; keyboardAccessible: true; label: modelData.n; selected: root.analyticsPeriod === modelData.v; onChosen: root.analyticsPeriod = modelData.v }
+                                    }
+                                }
+                                Flow {
+                                    Layout.fillWidth: true; spacing: 6
+                                    Choice { keyboardAccessible: true; label: "All clients"; selected: root.analyticsClient === "all"; onChosen: root.analyticsClient = "all" }
+                                    Repeater {
+                                        model: root.analyticsUsageClients
+                                        delegate: Choice { required property var modelData; keyboardAccessible: true; label: modelData.provider; selected: root.analyticsClient === modelData.provider; onChosen: root.analyticsClient = modelData.provider }
+                                    }
+                                }
+                                Flow {
+                                    visible: root.analyticsClient !== "all" && root.analyticsVendors.length > 1
+                                    Layout.fillWidth: true; spacing: 6
+                                    Choice { keyboardAccessible: true; label: "All providers"; selected: root.analyticsVendor === "all"; onChosen: root.analyticsVendor = "all" }
+                                    Repeater {
+                                        model: root.analyticsVendors
+                                        delegate: Choice { required property string modelData; keyboardAccessible: true; label: modelData; selected: root.analyticsVendor === modelData; onChosen: root.analyticsVendor = modelData }
+                                    }
+                                }
+                                GridLayout {
+                                    opacity: root.pageStage(2)
+                                    columns: analyticsContent.width >= 420 ? 3 : 1
+                                    Layout.fillWidth: true; columnSpacing: 24; rowSpacing: 16
+                                    Repeater {
+                                        model: ["tokens","cost","steps"]
+                                        delegate: ColumnLayout {
+                                            required property string modelData
+                                            required property int index
+                                            property var amount: modelData === "tokens" ? root.analyticsUsageTotals.totalTokens : modelData === "cost" ? root.analyticsUsageTotals.costUsd : root.analyticsUsageTotals.steps
+                                            Layout.fillWidth: true; spacing: 5
+                                            Description { text: modelData === "tokens" ? root.analyticsUsageTotals.tokensComplete ? "Tokens" : "Known tokens" : modelData === "cost" ? root.analyticsUsageTotals.costComplete ? "Usage cost" : "Known usage cost" : "Model steps"; font.pixelSize: 12 }
+                                            AnalyticsValue {
+                                                Layout.fillWidth: true
+                                                amount: Number(parent.amount || 0); order: index; money: modelData === "cost"
+                                                label: modelData === "tokens" ? "Tokens" : modelData === "cost" ? "Usage cost" : "Model steps"
+                                                loading: !root.usageReady && !root.analyticsError
+                                                available: root.usageReady && typeof parent.amount === "number" && (root.analyticsUsageTotals.steps > 0 || root.analyticsUsageTotals.totalTokens > 0)
+                                            }
+                                        }
                                     }
                                 }
                                 ColumnLayout {
-                                    id: openCodeUsage
-                                    visible: !root.hiddenProviders.includes("opencode") && root.openCodeAnalytics.status !== "not_detected"
-                                    Layout.fillWidth: true; spacing: 12
+                                    Layout.fillWidth: true; spacing: 10
                                     RowLayout {
-                                        Layout.fillWidth: true; spacing: 8
-                                        ProviderIcon { name: "opencode"; Layout.preferredWidth: 24; Layout.preferredHeight: 24 }
-                                        SectionTitle { text: "OpenCode" }
+                                        Layout.fillWidth: true
+                                        SectionTitle { text: root.analyticsClient === "all" ? "Activity" : root.analyticsClient+" activity"; font.pixelSize: 16 }
+                                        Choice { keyboardAccessible: true; label: "Line"; selected: prefs.chartMode === "line"; onChosen: { prefs.chartMode = "line"; root.analyticsHoverIndex = -1 } }
+                                        Choice { keyboardAccessible: true; label: "Bars"; selected: prefs.chartMode === "bars"; onChosen: { prefs.chartMode = "bars"; root.analyticsHoverIndex = -1 } }
                                     }
-                                    Description { visible: root.openCodeAnalytics.status !== "ok"; text: root.openCodeAnalytics.status === "loading" ? "Reading local OpenCode usage…" : "Local usage unavailable. Open OpenCode and refresh." }
-                                    GridLayout {
-                                        visible: root.openCodeAnalytics.status === "ok"
-                                        columns: Math.max(1,Math.min(3,Math.floor((pageScroll.width+12)/180)))
-                                        Layout.fillWidth: true; columnSpacing: 12; rowSpacing: 12
-                                        StatCard { label: "Tokens"; value: root.countText((root.openCodeAnalytics.totals || {}).totalTokens) }
-                                        StatCard { label: "Model steps"; value: root.countText((root.openCodeAnalytics.totals || {}).steps) }
-                                        StatCard { label: "Recorded cost"; value: root.usageCost(root.openCodeAnalytics.totals || {}) }
+                                    Flow {
+                                        Layout.fillWidth: true; spacing: 6
+                                        Choice { keyboardAccessible: true; label: "Tokens"; selected: root.analyticsMetric === "tokens"; onChosen: root.analyticsMetric = "tokens" }
+                                        Choice { keyboardAccessible: true; label: "Cost estimate"; selected: root.analyticsMetric === "cost"; onChosen: root.analyticsMetric = "cost" }
                                     }
-                                    Description { visible: root.openCodeAnalytics.status === "ok"; text: "All models used through OpenCode on this device. Recorded costs can be endpoint charges or catalogue estimates."; font.pixelSize: 11 }
+                                    Flow {
+                                        visible: prefs.chartMode === "bars"
+                                        Layout.fillWidth: true; spacing: 6
+                                        Choice { keyboardAccessible: true; label: root.analyticsClient === "all" ? "By client" : "By provider"; selected: prefs.analyticsBarsView !== "model"; onChosen: { prefs.analyticsBarsView = "daily"; root.analyticsHoverIndex = -1 } }
+                                        Choice { keyboardAccessible: true; label: "By model"; selected: prefs.analyticsBarsView === "model"; onChosen: { prefs.analyticsBarsView = "model"; root.analyticsHoverIndex = -1 } }
+                                    }
+                                    Item {
+                                        id: analyticsGraph
+                                        Layout.fillWidth: true; implicitHeight: 238
+                                        property var series: root.analyticsChartSeries
+                                        property var targetSeries: []
+                                        property var previousSeries: []
+                                        function interpolatedSeries() {
+                                            let progress = chartMotion.value
+                                            return targetSeries.map(item => {
+                                                let previous = previousSeries.find(old => old.id === item.id)
+                                                let values = ({})
+                                                if (previous) for (let point of previous.points) values[point.time] = point.value
+                                                let previousOpacity = previous ? Number(previous.opacity === undefined ? 1 : previous.opacity) : 0
+                                                let opacity = previousOpacity + ((item.exiting ? 0 : 1)-previousOpacity)*progress
+                                                return Object.assign({},item,{opacity:opacity,points:item.points.map(point => ({time:point.time,value:Number(values[point.time] || 0)+(point.value-Number(values[point.time] || 0))*progress}))})
+                                            })
+                                        }
+                                        function transitionSeries() {
+                                            if (JSON.stringify(targetSeries.filter(item => !item.exiting)) === JSON.stringify(series)) return
+                                            previousSeries = interpolatedSeries().filter(item => item.opacity > 0)
+                                            let times = series.length ? series[0].points : previousSeries.length ? previousSeries[0].points : []
+                                            let leaving = previousSeries.filter(old => !series.some(item => item.id === old.id)).map(old => Object.assign({},old,{exiting:true,points:times.map(point => ({time:point.time,value:0}))}))
+                                            targetSeries = series.concat(leaving)
+                                            chartMotion.jump(0)
+                                        }
+                                        MotionValue { id: chartMotion; targetValue: 1; dataMotion: true; instant: prefs.motionStyle === "reduced" || !root.settingsOpen || root.displayedSettingsTab !== "Analytics" }
+                                        MotionValue { id: chartEntrance; targetValue: root.settingsOpen && root.displayedSettingsTab === "Analytics" && root.settingsContentReveal > 0.01 ? 1 : 0; dataMotion: true }
+                                        MotionValue { id: chartBars; targetValue: prefs.chartMode === "bars" ? 1 : 0; dataMotion: true; factor: 0.7 }
+                                        Component.onCompleted: transitionSeries()
+                                        property bool hasActivity: series.some(item => item.points.some(point => point.value > 0)) || (chartMotion.value < 1 && previousSeries.some(item => item.points.some(point => point.value > 0)))
+                                        activeFocusOnTab: hasActivity
+                                        Accessible.role: Accessible.Chart
+                                        Accessible.name: (root.analyticsClient === "all" ? "All clients" : root.analyticsClient) + " " + root.analyticsMetric + " activity. Use left and right arrow keys for recorded values."
+                                        Accessible.description: root.analyticsTooltipText(root.analyticsHoverIndex)
+                                        Keys.onLeftPressed: root.analyticsHoverIndex = Math.max(0,root.analyticsHoverIndex-1)
+                                        Keys.onRightPressed: if (series.length) root.analyticsHoverIndex = Math.min(series[0].points.length-1,root.analyticsHoverIndex+1)
+                                        Keys.onEscapePressed: root.analyticsHoverIndex = -1
+                                        onActiveFocusChanged: if (!activeFocus) root.analyticsHoverIndex = -1
+                                        onSeriesChanged: { root.analyticsHoverIndex = -1; transitionSeries() }
+                                        Rectangle { anchors.fill: parent; color: "transparent"; radius: 8; border.width: analyticsGraph.activeFocus ? 2 : 0; border.color: root.primary }
+                                        Canvas {
+                                            id: analyticsCanvas
+                                            anchors.fill: parent
+                                            property var series: analyticsGraph.targetSeries
+                                            property real progress: chartMotion.value
+                                            property real entrance: chartEntrance.value
+                                            property real bars: chartBars.value
+                                            property color ink: root.foreground
+                                            property color labelColor: root.muted
+                                            property int hoverIndex: root.analyticsHoverIndex
+                                            onSeriesChanged: requestPaint()
+                                            onProgressChanged: requestPaint()
+                                            onEntranceChanged: requestPaint()
+                                            onBarsChanged: requestPaint()
+                                            onInkChanged: requestPaint()
+                                            onLabelColorChanged: requestPaint()
+                                            onHoverIndexChanged: requestPaint()
+                                            onWidthChanged: requestPaint()
+                                            onHeightChanged: requestPaint()
+                                            onPaint: {
+                                                let c=getContext("2d"); c.reset()
+                                                let left=50, top=12, w=Math.max(1,width-left-10), h=height-42
+                                                let count=series.length ? series[0].points.length : 0
+                                                if (!count || !analyticsGraph.hasActivity) return
+                                                function peak(items, stacked) {
+                                                    let highest=0
+                                                    let sums=({})
+                                                    for (let item of items) for (let point of item.points) {
+                                                        sums[point.time]=(sums[point.time] || 0)+point.value
+                                                        if (!stacked) highest=Math.max(highest,point.value)
+                                                    }
+                                                    if (stacked) for (let value of Object.values(sums)) highest=Math.max(highest,value)
+                                                    return highest || 1
+                                                }
+                                                let targetMaximum=peak(series,false)*(1-bars)+peak(series,true)*bars
+                                                let previousMaximum=analyticsGraph.previousSeries.length ? peak(analyticsGraph.previousSeries,false)*(1-bars)+peak(analyticsGraph.previousSeries,true)*bars : targetMaximum
+                                                let maximum=(previousMaximum+(targetMaximum-previousMaximum)*progress)*1.08
+                                                let displayed=analyticsGraph.interpolatedSeries()
+                                                let xAt=i => left+w*(i+0.5)/count
+                                                let targetHasActivity=analyticsGraph.series.some(item => item.points.some(point => point.value > 0))
+                                                c.globalAlpha=entrance*(analyticsGraph.previousSeries.length ? targetHasActivity ? 1 : 1-progress : progress)
+                                                c.font="10px sans-serif"; c.fillStyle=labelColor; c.textAlign="left"
+                                                for (let i=0;i<=3;i++) {
+                                                    let value=maximum*(1-i/3)
+                                                    c.fillText(root.analyticsMetric === "cost" ? "$"+value.toFixed(value<1?2:0) : root.countText(Math.round(value)),0,top+h*i/3+4)
+                                                }
+                                                c.textAlign="center"
+                                                let labels=Math.min(4,count)
+                                                for (let i=0;i<labels;i++) {
+                                                    let index=Math.round(i*(count-1)/Math.max(1,labels-1))
+                                                    let date=new Date(series[0].points[index].time*1000)
+                                                    c.fillText(root.analyticsPeriod === "1" ? Qt.formatTime(date,"HH:mm") : Qt.formatDate(date,"MMM d"),xAt(index),height-9)
+                                                }
+                                                c.globalAlpha=1
+                                                if (bars > 0) {
+                                                    let bar=Math.max(1,Math.min(24,w/count*0.72))
+                                                    for (let i=0;i<count;i++) {
+                                                        let base=0
+                                                        for (let item of displayed) {
+                                                            let value=Number(item.points[i].value || 0)*entrance
+                                                            c.fillStyle=item.color
+                                                            c.globalAlpha=bars*item.opacity*entrance*(hoverIndex < 0 || hoverIndex === i ? 1 : 0.6)
+                                                            let bh=h*value/maximum
+                                                            c.fillRect(xAt(i)-bar/2,top+h-h*base/maximum-bh,bar,bh)
+                                                            base+=value
+                                                        }
+                                                    }
+                                                    c.globalAlpha=1
+                                                }
+                                                if (bars < 1) {
+                                                    c.lineWidth=2.5; c.lineJoin="round"; c.lineCap="round"
+                                                    for (let item of displayed) {
+                                                        if (!item.points.some(point => point.value > 0)) continue
+                                                        c.globalAlpha=(1-bars)*item.opacity*entrance
+                                                        let points=item.points.map((point,i) => ({x:xAt(i),y:top+h*(1-point.value*entrance/maximum)}))
+                                                        function trace() {
+                                                        c.beginPath(); c.moveTo(points[0].x,points[0].y)
+                                                        for (let i=1;i<points.length;i++) {
+                                                            let a=points[i-1], b=points[i], before=points[Math.max(0,i-2)], after=points[Math.min(points.length-1,i+1)]
+                                                            let low=Math.min(a.y,b.y), high=Math.max(a.y,b.y)
+                                                            let c1=Math.max(low,Math.min(high,a.y+(b.y-before.y)/6))
+                                                            let c2=Math.max(low,Math.min(high,b.y-(after.y-a.y)/6))
+                                                            c.bezierCurveTo(a.x+(b.x-a.x)/3,c1,b.x-(b.x-a.x)/3,c2,b.x,b.y)
+                                                        }
+                                                        }
+                                                        trace()
+                                                        c.lineTo(points[points.length-1].x,top+h); c.lineTo(points[0].x,top+h); c.closePath()
+                                                        let tint=Qt.darker(item.color,1.0)
+                                                        let gradient=c.createLinearGradient(0,top,0,top+h)
+                                                        gradient.addColorStop(0,Qt.rgba(tint.r,tint.g,tint.b,0.26))
+                                                        gradient.addColorStop(1,Qt.rgba(tint.r,tint.g,tint.b,0.015))
+                                                        c.fillStyle=gradient; c.fill()
+                                                        trace(); c.strokeStyle=item.color; c.stroke()
+                                                        if (hoverIndex >= 0 && points[hoverIndex]) {
+                                                            c.fillStyle=item.color; c.beginPath(); c.arc(points[hoverIndex].x,points[hoverIndex].y,4,0,Math.PI*2); c.fill()
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        MText {
+                                            anchors.centerIn: parent; width: parent.width-32
+                                            opacity: analyticsGraph.hasActivity ? 0 : 1
+                                            visible: opacity > 0; color: root.muted
+                                            Behavior on opacity { NumberAnimation { duration: root.controlDuration() } }
+                                            font.pixelSize: 12; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap
+                                            text: !root.usageReady ? "Reading local usage…" : root.analyticsError ? root.analyticsError : root.analyticsMetric === "cost" && root.analyticsScopedSamples.length ? root.analyticsChartSeries.length ? "Recorded cost is $0.00 for this period." : "No pricing available for these models." : "No recorded activity for this period."
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.NoButton
+                                            onPositionChanged: mouse => {
+                                                let count=analyticsGraph.series.length ? analyticsGraph.series[0].points.length : 0
+                                                root.analyticsHoverIndex=analyticsGraph.hasActivity && mouse.x >= 50 && mouse.y < height-30 ? Math.max(0,Math.min(count-1,Math.floor((mouse.x-50)/Math.max(1,width-60)*count))) : -1
+                                            }
+                                            onExited: if (!analyticsGraph.activeFocus) root.analyticsHoverIndex = -1
+                                        }
+                                        Rectangle {
+                                            visible: root.analyticsHoverIndex >= 0 && analyticsGraph.hasActivity
+                                            width: Math.min(parent.width-40,Math.max(180,chartHint.implicitWidth+24)); height: chartHint.implicitHeight+20
+                                            x: Math.min(parent.width-width,Math.max(0,50+(parent.width-60)*(root.analyticsHoverIndex+0.5)/Math.max(1,analyticsGraph.series.length ? analyticsGraph.series[0].points.length : 1)-width/2))
+                                            y: 0; radius: 12; color: root.cardColor
+                                            MText { id: chartHint; anchors.fill: parent; anchors.margins: 10; text: root.analyticsTooltipText(root.analyticsHoverIndex); font.pixelSize: 11; wrapMode: Text.WrapAnywhere }
+                                        }
+                                    }
+                                    Flow {
+                                        visible: analyticsGraph.series.length > 0
+                                        Layout.fillWidth: true; spacing: 12
+                                        Repeater {
+                                            model: analyticsGraph.series
+                                            delegate: RowLayout {
+                                                required property var modelData
+                                                spacing: 5
+                                                Rectangle { width: 7; height: 7; radius: 2; color: modelData.color }
+                                                MText { text: modelData.name; font.pixelSize: 10; color: root.muted; elide: Text.ElideMiddle; Layout.maximumWidth: Math.min(260,analyticsContent.width-30) }
+                                            }
+                                        }
+                                    }
+                                    Description {
+                                        font.pixelSize: 11
+                                        text: (root.analyticsMetric === "cost" && root.analyticsUsageTotals.costComplete === false ? "Known costs only. Unpriced models show -." : "Costs include recorded charges and model-price estimates.") + (!root.hiddenProviders.includes("opencode") && (root.analyticsClient === "all" || root.analyticsClient === "OpenCode") && (root.openCodeAnalytics.timeline || {}).partial ? " Some timeline records are unavailable." : "")
+                                    }
+                                }
+                                ColumnLayout {
+                                    Layout.fillWidth: true; spacing: 14
+                                    SectionTitle { text: "Usage by client"; font.pixelSize: 16 }
                                     Repeater {
-                                        model: root.openCodeAnalytics.status === "ok" ? root.openCodeModels : []
+                                        model: root.analyticsUsageClients.filter(client => root.analyticsClient === "all" || client.provider === root.analyticsClient).map(client => root.analyticsVendor === "all" ? client : Object.assign({},client,{totals:root.analyticsUsageTotals}))
                                         delegate: ColumnLayout {
                                             required property var modelData
-                                            Layout.fillWidth: true; spacing: 3
+                                            Layout.fillWidth: true; spacing: 5
+                                            RowLayout {
+                                                Layout.fillWidth: true; spacing: 9
+                                                ProviderIcon { name: root.logo(modelData.provider); Layout.preferredWidth: 18; Layout.preferredHeight: 18 }
+                                                MText { text: modelData.provider; Layout.fillWidth: true; elide: Text.ElideRight; font.weight: Font.Medium }
+                                                MText { text: root.countText(modelData.totals.totalTokens); font.weight: Font.DemiBold; Layout.preferredWidth: 80; horizontalAlignment: Text.AlignRight }
+                                                MText { text: root.analyticsCostText(modelData.totals.costUsd,typeof modelData.totals.costUsd === "number"); font.pixelSize: 12; color: root.muted; Layout.preferredWidth: 100; horizontalAlignment: Text.AlignRight }
+                                            }
+                                            RowLayout {
+                                                Layout.fillWidth: true
+                                                MText { text: (root.analyticsUsageTotals.totalTokens ? (100*Number(modelData.totals.totalTokens || 0)/root.analyticsUsageTotals.totalTokens).toFixed(1) : "0")+"% of tokens · "+root.countText(modelData.totals.steps)+" steps"; font.pixelSize: 11; color: root.muted; Layout.fillWidth: true; wrapMode: Text.WordWrap }
+                                            }
+                                            Rectangle {
+                                                Layout.fillWidth: true; implicitHeight: 3; radius: 1.5; color: root.track
+                                                Rectangle { width: parent.width * Math.min(1,Number(modelData.totals.totalTokens || 0)/Math.max(1,root.analyticsUsageTotals.totalTokens)); height: parent.height; radius: 1.5; color: root.providerColor(modelData.provider) }
+                                            }
+                                            Description { visible: modelData.partial || modelData.totals.tokensComplete === false || modelData.totals.costComplete === false; text: [modelData.totals.costComplete === false ? "Known cost only." : "",modelData.totals.tokensComplete === false ? "Output counts are partly unavailable." : "",modelData.partial ? "Some local records could not be read." : ""].filter(note => note.length).join(" "); font.pixelSize: 11 }
+                                        }
+                                    }
+                                    Description { visible: root.usageReady && !root.analyticsUsageClients.length; text: "No local client usage recorded for this period."; font.pixelSize: 12 }
+                                    Description { visible: !root.hiddenProviders.includes("opencode") && root.openCodeAnalytics.status === "unavailable"; text: "OpenCode usage is unavailable. Open OpenCode and refresh."; font.pixelSize: 11 }
+                                    Description { text: "OpenCode usage is device-wide. Codex follows each visible local account. Recorded and estimated costs are not a bill."; font.pixelSize: 11 }
+                                }
+                                ColumnLayout {
+                                    visible: root.analyticsUsageTotals.totalTokens > 0
+                                    Layout.fillWidth: true; spacing: 12
+                                    SectionTitle { text: "Tokens by type"; font.pixelSize: 16 }
+                                    Row {
+                                        Layout.fillWidth: true; height: 7
+                                        Repeater {
+                                            model: root.analyticsComposition
+                                            delegate: Rectangle { required property var modelData; width: parent.width*modelData.value/Math.max(1,root.analyticsUsageTotals.totalTokens); height: 7; color: modelData.color }
+                                        }
+                                    }
+                                    Flow {
+                                        Layout.fillWidth: true; spacing: 12
+                                        Repeater {
+                                            model: root.analyticsComposition
+                                            delegate: RowLayout {
+                                                required property var modelData
+                                                spacing: 5
+                                                Rectangle { width: 7; height: 7; radius: 2; color: modelData.color }
+                                                MText { text: modelData.name+"  "+root.countText(modelData.value); font.pixelSize: 11; color: root.muted }
+                                            }
+                                        }
+                                    }
+                                    Description { visible: root.analyticsUsageTotals.tokensComplete === false; text: "Composition includes known token counts only."; font.pixelSize: 11 }
+                                }
+                                ColumnLayout {
+                                    visible: root.analyticsModels.length > 0
+                                    Layout.fillWidth: true; spacing: 14
+                                    SectionTitle { text: "Models"; font.pixelSize: 16 }
+                                    RowLayout {
+                                        Layout.fillWidth: true; spacing: 10
+                                        Description { text: "Model"; font.pixelSize: 11 }
+                                        MText { text: "Tokens"; color: root.muted; font.pixelSize: 11; Layout.preferredWidth: 74; horizontalAlignment: Text.AlignRight }
+                                        MText { text: "Share"; color: root.muted; font.pixelSize: 11; Layout.preferredWidth: 50; horizontalAlignment: Text.AlignRight; visible: analyticsContent.width >= 500 }
+                                        MText { text: "Cost"; color: root.muted; font.pixelSize: 11; Layout.preferredWidth: 86; horizontalAlignment: Text.AlignRight }
+                                    }
+                                    Repeater {
+                                        model: root.analyticsModels
+                                        delegate: ColumnLayout {
+                                            required property var modelData
+                                            Layout.fillWidth: true; spacing: 4
                                             RowLayout {
                                                 Layout.fillWidth: true; spacing: 10
-                                                MText { text: root.openCodeModelName(modelData); Layout.fillWidth: true; elide: Text.ElideRight; font.weight: Font.Medium }
-                                                MText { text: root.usageCost(modelData); font.pixelSize: 12 }
+                                                MText { text: modelData.client === "OpenCode" ? root.openCodeModelName(modelData) : modelData.modelID; Layout.fillWidth: true; elide: Text.ElideMiddle; font.pixelSize: 13; font.weight: Font.Medium }
+                                                MText { text: root.countText(modelData.totalTokens); font.pixelSize: 12; Layout.preferredWidth: 74; horizontalAlignment: Text.AlignRight }
+                                                MText { text: (100*Number(modelData.totalTokens || 0)/Math.max(1,Number(root.analyticsUsageTotals.totalTokens || 0))).toFixed(1)+"%"; color: root.muted; font.pixelSize: 12; Layout.preferredWidth: 50; horizontalAlignment: Text.AlignRight; visible: analyticsContent.width >= 500 }
+                                                MText { text: root.analyticsCostText(modelData.costUsd,typeof modelData.costUsd === "number"); font.pixelSize: 12; Layout.preferredWidth: 86; horizontalAlignment: Text.AlignRight }
                                             }
-                                            MText { text: modelData.providerID + " · " + root.countText(modelData.steps) + " steps · " + root.countText(modelData.totalTokens) + " tokens"; font.pixelSize: 11; color: root.muted; Layout.fillWidth: true; wrapMode: Text.WordWrap }
-                                            MText { text: root.countText(modelData.inputTokens) + " input · " + root.countText(modelData.outputTokens) + " output · " + root.countText(modelData.cachedInputTokens) + " cached · " + root.countText(modelData.reasoningTokens) + " reasoning"; font.pixelSize: 10; color: root.muted; Layout.fillWidth: true; wrapMode: Text.WordWrap }
-                                            MText { visible: !!root.openCodeObservation(modelData).observation && !!root.openCodeObservation(modelData).observation.limitObservedAt; text: root.freeLimitText(root.openCodeObservation(modelData)); font.pixelSize: 11; color: root.muted; Layout.fillWidth: true; wrapMode: Text.WordWrap }
+                                            Description { text: modelData.client+" · "+modelData.providerID+" · "+root.countText(modelData.steps)+" steps · "+root.countText(modelData.cachedInputTokens)+" cached"; font.pixelSize: 10 }
+                                            Rectangle { Layout.fillWidth: true; implicitHeight: 2; color: "transparent"
+                                                Rectangle { width: parent.width*Number(modelData.totalTokens || 0)/Math.max(1,Number(root.analyticsUsageTotals.totalTokens || 0)); height: 2; color: root.analyticsModelColor(JSON.stringify([modelData.client,modelData.providerID,modelData.modelID]),modelData.client) }
+                                            }
+                                            Description { visible: modelData.client === "OpenCode" && !!root.openCodeObservation(modelData).observation && !!root.openCodeObservation(modelData).observation.limitObservedAt; text: root.freeLimitText(root.openCodeObservation(modelData)); font.pixelSize: 11 }
                                         }
                                     }
-                                    Description { visible: root.openCodeAnalytics.status === "ok" && root.openCodeModels.length === 0; text: "No model activity recorded in this period." }
+                                    Description { visible: !root.openCodeModels.length; text: "No model activity recorded in this period."; font.pixelSize: 12 }
                                     Description { visible: !!root.openCodeAnalytics.modelsTruncated; text: "Showing the first 256 models. Totals include all models."; font.pixelSize: 11 }
                                 }
-                                Repeater {
-                                    model: root.clientUsage.filter(c => !root.hiddenProviders.includes(root.logo(c.provider)))
-                                    delegate: ColumnLayout {
-                                        required property var modelData
-                                        Layout.fillWidth: true; spacing: 12
-                                        RowLayout {
-                                            Layout.fillWidth: true; spacing: 8
-                                            ProviderIcon { name: root.logo(modelData.provider); Layout.preferredWidth: 24; Layout.preferredHeight: 24 }
-                                            SectionTitle { text: modelData.provider }
-                                        }
-                                        GridLayout {
-                                            visible: modelData.status === "ok"
-                                            columns: pageScroll.width>=520 ? 3 : 1; Layout.fillWidth: true; columnSpacing: 12; rowSpacing: 12
-                                            StatCard { label: modelData.totals.tokensComplete === false ? "Known tokens" : "Tokens"; value: root.countText(modelData.totals.totalTokens) }
-                                            StatCard { label: "Model steps"; value: root.countText(modelData.totals.steps) }
-                                            StatCard { label: modelData.totals.costComplete === false ? "Known usage cost" : "Usage cost"; value: root.usageCost(modelData.totals) }
-                                        }
-                                        Description { text: modelData.status !== "ok" ? "No local usage recorded for this period." : modelData.provider === "Claude Code" && modelData.totals.tokensComplete === false ? "Input and cache totals from local transcripts. Final output counts are unavailable in these records." : modelData.partial ? "Partial local usage. One or more oversized or unreadable records were skipped." : "Local client usage on this device. Recorded costs can be estimates."; font.pixelSize: 11 }
-                                    }
-                                }
-                                RowLayout {
-                                    Layout.fillWidth: true; spacing: 8
-                                    ProviderIcon { name: "codex"; Layout.preferredWidth: 24; Layout.preferredHeight: 24 }
-                                    SectionTitle { text: "Codex" }
-                                }
-                                RowLayout { opacity: root.pageStage(3); transform: ItemGrowth { stage: root.pageStage(3) }
-                                    Layout.fillWidth: true
-                                    Choice { label: "Tokens"; selected: root.analyticsMetric === "tokens"; onChosen: root.analyticsMetric = "tokens" }
-                                    Choice { label: "Cost estimate"; selected: root.analyticsMetric === "cost"; onChosen: root.analyticsMetric = "cost" }
-                                    Item { Layout.fillWidth: true }
-                                    Choice { label: "Line"; selected: prefs.chartMode === "line"; onChosen: { if (prefs.chartMode !== "line") { prefs.chartMode = "line"; pageDataClock.jump(0) } } }
-                                    Choice { label: "Bars"; selected: prefs.chartMode === "bars"; onChosen: { if (prefs.chartMode !== "bars") { prefs.chartMode = "bars"; pageDataClock.jump(0) } } }
-                                }
-                                GridLayout {
-                                    columns: 2; Layout.fillWidth: true; columnSpacing: 12; rowSpacing: 12
-                                    StatCard { opacity: root.pageStage(4); transform: ItemGrowth { stage: root.pageStage(4) } label: "Estimated API cost"; value: root.analyticsTotals.requests && root.analyticsTotals.costComplete ? root.costText(root.analyticsTotals.cost) : "—" }
-                                    StatCard { opacity: root.pageStage(5); transform: ItemGrowth { stage: root.pageStage(5) } label: "Input tokens"; value: root.countText(root.analyticsTotals.input) }
-                                    StatCard { opacity: root.pageStage(6); transform: ItemGrowth { stage: root.pageStage(6) } label: "Output tokens"; value: root.countText(root.analyticsTotals.output) }
-                                    StatCard { opacity: root.pageStage(7); transform: ItemGrowth { stage: root.pageStage(7) } label: "Requests"; value: root.countText(root.analyticsTotals.requests) }
-                                }
-                                Flow { Layout.fillWidth: true; spacing: 14
+                                ColumnLayout {
+                                    visible: (root.analyticsClient === "all" || root.analyticsClient === "Codex") && root.analyticsAccounts.length > 0
+                                    Layout.fillWidth: true; spacing: 14
+                                    SectionTitle { text: "Codex accounts"; font.pixelSize: 16 }
                                     Repeater {
-                                        model: root.analyticsProviders
-                                        delegate: RowLayout {
-                                            required property string modelData
-                                            spacing: 6
-                                            Rectangle { Layout.preferredWidth: 8; Layout.preferredHeight: 8; radius: 4; color: root.providerColor(modelData) }
-                                            MText { text: modelData; color: root.muted; font.pixelSize: 11 }
+                                        model: root.analyticsAccounts
+                                        delegate: ColumnLayout {
+                                            required property var modelData
+                                            Layout.fillWidth: true; spacing: 4
+                                            RowLayout {
+                                                Layout.fillWidth: true; spacing: 10
+                                                MText { text: modelData.name || modelData.id; Layout.fillWidth: true; elide: Text.ElideMiddle; font.pixelSize: 13 }
+                                                MText { text: root.countText(modelData.input+modelData.output); font.pixelSize: 12 }
+                                            }
+                                            Description { text: (modelData.authKind === "api_key" ? "API key · " : "")+root.countText(modelData.requests)+" requests · "+root.countText(modelData.input)+" input · "+root.countText(modelData.output)+" output"; font.pixelSize: 11 }
                                         }
                                     }
                                 }
-                                Description { opacity: root.pageStage(8); transform: ItemGrowth { stage: root.pageStage(8) }
-                                    text: !root.analyticsTotals.requests ? root.analyticsStatus : root.analyticsStatus + " · " + root.countText(root.analyticsTotals.requests) + " requests · " + root.countText(root.analyticsTotals.cached) + " cached input tokens · " + root.countText(root.analyticsTotals.reasoning) + " reasoning tokens" + (root.analyticsTotals.costComplete ? "" : " · Cost estimate unavailable for one or more models.") }
-                                Rectangle { opacity: root.pageStage(9); transform: ItemGrowth { stage: root.pageStage(9) }
-                                    id: analyticsGraph
-                                    Layout.fillWidth: true; implicitHeight: 260; radius: 22; color: root.cardColor
-                                    Canvas {
-                                        anchors.fill: parent
-                                        property var points: root.analyticsPlot
-                                        property string period: root.analyticsPeriod
-                                        property string metric: root.analyticsMetric
-                                        property string mode: prefs.chartMode
-                                        property color gridColor: root.track
-                                        property color labelColor: root.muted
-                                        onPointsChanged: requestPaint()
-                                        onPeriodChanged: requestPaint()
-                                        onMetricChanged: requestPaint()
-                                        onModeChanged: requestPaint()
-                                        onGridColorChanged: requestPaint()
-                                        onLabelColorChanged: requestPaint()
-                                        onWidthChanged: requestPaint()
-                                        onHeightChanged: requestPaint()
-                                        onPaint: {
-                                            let c = getContext("2d"); c.reset()
-                                            let left = 54, right = 18, top = 18, bottom = 38
-                                            let w = Math.max(1,width-left-right), h = Math.max(1,height-top-bottom)
-                                            let max = 1
-                                            points.forEach(series => series.points.forEach(point => { max = Math.max(max, Number(point.value) || 0) }))
-                                            c.font = "11px sans-serif"; c.fillStyle = labelColor; c.strokeStyle = gridColor; c.lineWidth = 1
-                                            for (let i=0;i<=4;i++) {
-                                                let value = max*(1-i/4), y = top+h*i/4
-                                                c.beginPath(); c.moveTo(left,y); c.lineTo(left+w,y); c.stroke()
-                                                c.fillText(metric === "cost" ? "$"+value.toFixed(value<1?2:1) : root.countText(value), 4, y+4)
-                                            }
-                                            let end=Date.now()/1000, start=end-Number(period)*86400
-                                            let interval=period==="1"?3600:86400
-                                            let step=Math.max(interval,Math.ceil((end-start)/4/interval)*interval)
-                                            c.fillStyle=labelColor; c.textAlign="center"
-                                            for(let time=Math.ceil(start/step)*step;time<=end;time+=step){
-                                                let x=left+w*(time-start)/(end-start), date=new Date(time*1000)
-                                                let label=period==="1"?date.toLocaleTimeString(undefined,{hour:"numeric"}):date.toLocaleDateString(undefined,{month:"short",day:"numeric"})
-                                                c.fillText(label,x,height-12)
-                                            }
-                                            c.textAlign="start"
-                                            if (!points.length || !points.some(series => series.points.length)) return
-                                            if (mode === "bars") {
-                                                let count=points[0].points.length, groupWidth=w/Math.max(count,1)
-                                                let bar=Math.max(1,Math.min(16,groupWidth/Math.max(points.length,1)*0.72))
-                                                points.forEach((series,seriesIndex)=>{
-                                                    c.fillStyle=root.providerColor(series.provider)
-                                                    series.points.forEach(point=>{
-                                                        let x=left+w*(point.time-start)/(end-start)+(seriesIndex-(points.length-1)/2)*bar
-                                                        let bh=h*point.value/max
-                                                        c.fillRect(x-bar/2,top+h-bh,bar,bh)
-                                                    })
-                                                })
-                                            } else {
-                                                c.lineWidth=2.4; c.lineJoin="round"; c.lineCap="round"
-                                                points.forEach(series=>{
-                                                    if(series.points.length<2)return
-                                                    c.strokeStyle=root.providerColor(series.provider)
-                                                    let coords=series.points.map(point=>({x:left+w*(point.time-start)/(end-start),y:top+h*(1-point.value/max)}))
-                                                    c.beginPath(); c.moveTo(coords[0].x,coords[0].y)
-                                                    for(let index=1;index<coords.length;index++){
-                                                        let previous=coords[index-1],current=coords[index]
-                                                        let midX=(previous.x+current.x)/2,midY=(previous.y+current.y)/2
-                                                        c.quadraticCurveTo(previous.x,previous.y,midX,midY)
-                                                    }
-                                                    c.lineTo(coords[coords.length-1].x,coords[coords.length-1].y)
-                                                    c.stroke()
-                                                })
-                                            }
-                                        }
-                                    }
-                                    MText { anchors.centerIn: parent; visible: root.analyticsPlot.length === 0; text: root.analyticsMetric === "cost" && root.analyticsTotals.requests ? "A complete cost estimate is unavailable for this period" : "No token activity for this period"; color: root.muted; font.pixelSize: 12; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap; width: parent.width-48 }
-                                }
-                                SectionTitle { opacity: root.pageStage(10); transform: ItemGrowth { stage: root.pageStage(10) }
-                                    text: "Accounts" }
-                                Repeater {
-                                    model: root.analyticsAccounts
-                                    delegate: RowLayout {
-                                        required property var modelData
-                                        required property int index
-                                        opacity: root.pageStage(index+11); transform: ItemGrowth { stage: root.pageStage(index+11) }
-                                        Layout.fillWidth: true; spacing: 10
-                                        Rectangle { Layout.preferredWidth: 8; Layout.preferredHeight: 8; radius: 4; color: index % 2 === 0 ? root.primary : root.weeklyColor }
-                                        MText { Layout.fillWidth: true; elide: Text.ElideRight; text: modelData.name || modelData.id }
-                                        Rectangle { visible: modelData.authKind === "api_key"; radius: 10; color: root.track; implicitWidth: apiBadge.implicitWidth+14; implicitHeight: 22
-                                            MText { id: apiBadge; anchors.centerIn: parent; text: "API"; color: root.foreground; font.pixelSize: 10; font.weight: Font.DemiBold }
-                                        }
-                                        MText { text: root.countText(modelData.input) + " in · " + root.countText(modelData.output) + " out · " + root.countText(modelData.requests) + " requests"; color: root.muted; font.pixelSize: 11 }
-                                    }
-                                }
-                                Description { visible: root.analyticsTotals.requests === 0; opacity: root.pageStage(12); transform: ItemGrowth { stage: root.pageStage(12) }
-                                    text: "Usage appears here after a Codex session records token counts. API-key accounts can show usage here while quota resources remain unavailable." }
                             }
                             ColumnLayout {
-                                visible: root.settingsTab === "Behaviour"; Layout.fillWidth: true; spacing: 14
+                                visible: root.displayedSettingsTab === "Behaviour"; Layout.fillWidth: true; spacing: 14
                                 RowLayout { opacity: root.pageStage(1); transform: ItemGrowth { stage: root.pageStage(1) }
                                     MText { text: "Hover activation"; Layout.fillWidth: true } MSwitch { checked: prefs.hoverEnabled; onToggled: prefs.hoverEnabled = checked } }
                                 RowLayout { opacity: root.pageStage(2); transform: ItemGrowth { stage: root.pageStage(2) }
@@ -2535,10 +2886,10 @@ ShellRoot {
                                 Description { opacity: root.pageStage(8); transform: ItemGrowth { stage: root.pageStage(8) }
                                     text: "The daemon collects quotas every three minutes. This setting only changes how often the drawer reads its cache." }
                                 Choice { opacity: root.pageStage(9); transform: ItemGrowth { stage: root.pageStage(9) }
-                                    label: "Restore defaults"; onChosen: { prefs.followTheme=true; prefs.colorScheme="mono"; prefs.hoverEnabled=true; prefs.fullscreenOverride=false; prefs.motionMs=240; prefs.dataMotionMs=450; prefs.dismissDelay=350; prefs.layoutWidth=360; prefs.cacheSeconds=5; prefs.viewMode="grid"; prefs.hotspot="top-right"; prefs.staggerEnabled=true; prefs.hiddenProviders="[]"; prefs.hiddenAccounts="[]"; prefs.hideUnavailableAccounts=false; prefs.chartMode="line"; prefs.hotspotSize=40; prefs.hotspotRevision=1; prefs.fontChoice="auto"; prefs.cardRadius=24; prefs.edgeFades=true; prefs.fadeDepth=28; prefs.localShortcutsEnabled=true; prefs.globalShortcutsEnabled=true; prefs.shortcutBindings="{}"; prefs.bindSyntax="conf"; prefs.motionStyle="smooth"; prefs.trackpadSpeed=1.6; prefs.wispMotion=true } }
+                                    label: "Restore defaults"; onChosen: { prefs.followTheme=true; prefs.colorScheme="mono"; prefs.hoverEnabled=true; prefs.fullscreenOverride=false; prefs.motionMs=240; prefs.dataMotionMs=450; prefs.dismissDelay=350; prefs.layoutWidth=360; prefs.cacheSeconds=5; prefs.viewMode="grid"; prefs.hotspot="top-right"; prefs.staggerEnabled=true; prefs.hiddenProviders="[]"; prefs.hiddenAccounts="[]"; prefs.hideUnavailableAccounts=false; prefs.chartMode="line"; prefs.analyticsBarsView="daily"; prefs.hotspotSize=40; prefs.hotspotRevision=1; prefs.fontChoice="auto"; prefs.cardRadius=24; prefs.edgeFades=true; prefs.fadeDepth=28; prefs.localShortcutsEnabled=true; prefs.globalShortcutsEnabled=true; prefs.shortcutBindings="{}"; prefs.bindSyntax="conf"; prefs.motionStyle="smooth"; prefs.trackpadSpeed=1.6; prefs.wispMotion=true } }
                             }
                             ColumnLayout {
-                                visible: root.settingsTab === "Shortcuts"; Layout.fillWidth: true; spacing: 14
+                                visible: root.displayedSettingsTab === "Shortcuts"; Layout.fillWidth: true; spacing: 14
                                 SectionTitle { opacity: root.pageStage(1); transform: ItemGrowth { stage: root.pageStage(1) }
                                     text: "Desktop shortcuts" }
                                 Description { opacity: root.pageStage(2); transform: ItemGrowth { stage: root.pageStage(2) }
@@ -2661,7 +3012,7 @@ ShellRoot {
                                     text: "In-app shortcuts work when the control centre has keyboard focus. The hover drawer deliberately does not steal focus." }
                             }
                             ColumnLayout {
-                                visible: root.settingsTab === "Updates"; Layout.fillWidth: true; spacing: 16
+                                visible: root.displayedSettingsTab === "Updates"; Layout.fillWidth: true; spacing: 16
                                 Description { opacity: root.pageStage(1); transform: ItemGrowth { stage: root.pageStage(1) }
                                     text: "Keep aether up to date from its official GitHub repository. Automatic installation is opt-in. Updates do not modify your project checkout, credentials or preferences." }
                                 Rectangle { opacity: root.pageStage(2); transform: ItemGrowth { stage: root.pageStage(2) }
@@ -2707,7 +3058,7 @@ ShellRoot {
                                     label: "Development commits ↗"; url: "https://github.com/maynkudu/aether-ai/commits/main" }
                             }
                             ColumnLayout {
-                                visible: root.settingsTab === "About"; Layout.fillWidth: true; spacing: 16
+                                visible: root.displayedSettingsTab === "About"; Layout.fillWidth: true; spacing: 16
                                 Rectangle { opacity: root.pageStage(1); transform: ItemGrowth { stage: root.pageStage(1) }
                                     
                                     Layout.fillWidth: true; implicitHeight: 222; radius: 26; color: root.cardColor
