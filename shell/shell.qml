@@ -2374,7 +2374,7 @@ ShellRoot {
                                 }
                                 Flow {
                                     Layout.fillWidth: true; spacing: 8; opacity: root.pageStage(2)
-                                    Repeater { model: [{v:"1",n:"24 hours"},{v:"7",n:"7 days"},{v:"30",n:"30 days"}]
+                                    Repeater { model: [{v:"1",n:"24 hours"},{v:"7",n:"7 days"},{v:"30",n:"30 days"},{v:"90",n:"90 days"}]
                                         delegate: Choice { required property var modelData; label: modelData.n; selected: root.analyticsPeriod===modelData.v; onChosen: root.analyticsPeriod=modelData.v }
                                     }
                                 }
